@@ -1,0 +1,20 @@
+# Example watches. Check each page and its robots.txt first:
+#   politewatch check-url <url>
+# The selectors and regexes are examples; adjust them to the page you watch.
+
+watches:
+  - name: python-downloads
+    url: "https://www.python.org/downloads/"
+    selector: ".download-for-current-os"
+    every: 300
+
+  - name: python-blogs
+    url: "https://www.python.org/blogs/"
+    new_links: 'Python 3\.\d+'
+    every: 300
+
+  # Example of alert_when_appears on a placeholder URL:
+  # - name: placeholder-appears
+  #   url: "https://your-site.example/announcements"
+  #   alert_when_appears: 'Release'
+  #   every: 300
