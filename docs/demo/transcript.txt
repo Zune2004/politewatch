@@ -1,0 +1,25 @@
+$ politewatch check-url "https://www.google.com/search?q=python+release"
+robots.txt: disallowed - robots.txt from www.google.com says 'Disallow: /search'
+crawl-delay: none
+not fetching: robots.txt disallows this page
+
+$ politewatch check-url https://www.python.org/downloads/ --selector .download-for-current-os
+robots.txt: allowed - robots.txt from www.python.org has no rule against this page
+crawl-delay: none
+HTTP status: 200
+Download the latest version for Android
+Download the latest source release
+Download Python 3.15.2
+...
+
+$ cat watches.yml
+watches:
+  - name: python-release
+    url: "https://www.python.org/downloads/"
+    selector: ".download-for-current-os"
+
+$ politewatch run --dry-run
+python-release: waiting (site pacing, try again in 298 s)
+
+$ politewatch run --dry-run      # 5 minutes later
+python-release: baseline saved (565 chars)

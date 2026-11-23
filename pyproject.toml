@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "politewatch"
-version = "0.1.0"
+version = "0.1.1"
 description = "Phone alerts when a web page changes, respecting each site's robots.txt."
 readme = "README.md"
 keywords = ["website", "change detection", "monitor", "alerts", "ntfy", "robots.txt"]
@@ -27,5 +27,11 @@ browser = ["playwright>=1.40"]
 [project.scripts]
 politewatch = "politewatch.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["politewatch*"]
+[tool.setuptools]
+packages = ["politewatch", "politewatch.skill_data"]
+
+[tool.setuptools.package-dir]
+"politewatch.skill_data" = "skills/politewatch"
+
+[tool.setuptools.package-data]
+"politewatch.skill_data" = ["*.md"]

@@ -108,7 +108,7 @@ def test_tagline_identical_across_docs_and_metadata():
     pyproject_tagline = m.group(1)
     assert pyproject_tagline == expected, f"pyproject description {pyproject_tagline!r} != {expected!r}"
 
-    skill_readme_text = (ROOT / "skill" / "README.md").read_text(encoding="utf-8")
+    skill_readme_text = (ROOT / "skills" / "README.md").read_text(encoding="utf-8")
     skill_lines = [line.strip() for line in skill_readme_text.splitlines() if line.strip()]
     assert skill_lines[0] == "# politewatch skill"
     skill_tagline = skill_lines[1]
@@ -116,3 +116,25 @@ def test_tagline_identical_across_docs_and_metadata():
 
     assert readme_tagline == pyproject_tagline == skill_tagline == expected
 
+
+def test_demo_gif_present_and_valid():
+    readme = _readme()
+    expected_md = "![politewatch demo: refuses a page robots.txt forbids, watches one it allows](docs/demo.gif)"
+    expected_caption = "Real output, recorded 2026-11-23."
+    assert expected_md in readme, f"README.md must reference docs/demo.gif using {expected_md!r}"
+    assert expected_caption in readme, f"README.md must include caption {expected_caption!r}"
+
+    # Verify placement right under tagline
+    lines = [line.strip() for line in readme.splitlines() if line.strip()]
+    tagline_idx = lines.index("Phone alerts when a web page changes, respecting each site's robots.txt.")
+    assert lines[tagline_idx + 1] == expected_md, "demo gif must appear right under tagline"
+    assert lines[tagline_idx + 2] == expected_caption, "demo gif caption must appear right under gif"
+
+    gif_path = ROOT / "docs" / "demo.gif"
+    assert gif_path.exists(), "docs/demo.gif must exist"
+    assert gif_path.is_file(), "docs/demo.gif must be a file"
+
+    content = gif_path.read_bytes()
+    assert len(content) > 0, "docs/demo.gif must not be empty"
+    assert len(content) < 2.5 * 1024 * 1024, f"docs/demo.gif must be under 2.5 MB (was {len(content)} bytes)"
+    assert content[:6] in (b"GIF87a", b"GIF89a"), f"docs/demo.gif must be a valid GIF (header: {content[:6]!r})"

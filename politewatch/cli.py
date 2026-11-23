@@ -68,6 +68,19 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--state", type=Path, default=DEFAULT_STATE)
 
     commands.add_parser("test-notify", help="send one test notification")
+
+    install = commands.add_parser(
+        "install-skill", help="install the politewatch skill for AI coding agents"
+    )
+    install.add_argument(
+        "--project", action="store_true", help="install to project folders (./.claude and ./.agents)"
+    )
+    install.add_argument(
+        "--dry-run", action="store_true", help="print paths and write nothing"
+    )
+    install.add_argument(
+        "--force", action="store_true", help="overwrite existing different skill files"
+    )
     return parser
 
 
@@ -103,6 +116,14 @@ def main(argv: list[str] | None = None, clock=time.time) -> int:
     load_dotenv(Path(".env"))
     if args.command == "test-notify":
         return test_notify()
+    if args.command == "install-skill":
+        from .skills import install_skill
+
+        return install_skill(
+            project=args.project,
+            dry_run=args.dry_run,
+            force=args.force,
+        )
     if args.command == "check-url":
         return check_url(args, clock=clock)
     try:

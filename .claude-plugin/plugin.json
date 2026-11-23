@@ -1,0 +1,20 @@
+{
+  "name": "politewatch",
+  "version": "0.1.1",
+  "description": "Phone alerts when a web page changes, respecting each site's robots.txt.",
+  "author": {
+    "name": "Zune2004",
+    "url": "https://github.com/Zune2004"
+  },
+  "homepage": "https://github.com/Zune2004/politewatch",
+  "repository": "https://github.com/Zune2004/politewatch",
+  "license": "MIT",
+  "keywords": [
+    "website",
+    "change detection",
+    "monitor",
+    "alerts",
+    "ntfy",
+    "robots.txt"
+  ]
+}

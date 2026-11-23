@@ -41,6 +41,7 @@ All commands below are subcommands of `politewatch` (`politewatch.cli.build_pars
 | `politewatch check-url <url> --browser` | render the page with Playwright before showing it | same |
 | `politewatch check-url <url> --state <path>` | use a different state file (default `state/state.json`) | same |
 | `politewatch test-notify` | send one test notification | `0` on success, `1` if the notification failed |
+| `politewatch install-skill` | install skill files for AI coding agents (`--project`, `--dry-run`, `--force`) | `0` on success, `1` on error |
 
 `run --every` accepts at least 30 seconds. The CLI also enforces `--every` at least 30 seconds even when the watch-level minimum differs.
 

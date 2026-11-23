@@ -415,7 +415,7 @@ def test_n8_cp1252_stdout_does_not_crash(monkeypatch):
     print("▼ →")
     stream.flush()
 
-    assert raw.getvalue().decode("utf-8").replace("\r\n", "\n").strip() == "0.1.0\n▼ →"
+    assert raw.getvalue().decode("utf-8").replace("\r\n", "\n").strip() == "0.1.1\n▼ →"
 
 
 # ---------------------------------------------------------------------------

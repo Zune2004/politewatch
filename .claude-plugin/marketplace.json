@@ -1,0 +1,14 @@
+{
+  "name": "politewatch",
+  "description": "politewatch: phone alerts when a web page changes, respecting each site's robots.txt.",
+  "owner": {
+    "name": "Zune2004"
+  },
+  "plugins": [
+    {
+      "name": "politewatch",
+      "source": "./",
+      "description": "Phone alerts when a web page changes, respecting each site's robots.txt."
+    }
+  ]
+}

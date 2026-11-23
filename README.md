@@ -2,38 +2,70 @@
 
 Phone alerts when a web page changes, respecting each site's robots.txt.
 
-## Tell Claude what to watch
+![politewatch demo: refuses a page robots.txt forbids, watches one it allows](docs/demo.gif)
+
+Real output, recorded 2026-11-23.
+
+## Tell an agent what to watch
 
 > User: Tell me when https://www.python.org/downloads/ gets a new Python release.
 >
-> Claude: I checked robots.txt for python.org and it allows downloads. Before I set up the watch: some sites' terms forbid automated access even where robots.txt allows it. Have you checked python.org's terms of use?
+> Agent: I checked robots.txt for python.org and it allows downloads. Before I set up the watch: some sites' terms forbid automated access even where robots.txt allows it. Have you checked python.org's terms of use?
 >
 > User: Yes, that's fine.
 >
-> Claude: I'll watch the page every 5 minutes and alert your phone when the version changes. Writing this to `watches.yml` and running a dry-run now.
+> Agent: I'll watch the page every 5 minutes and alert your phone when the version changes. Writing this to `watches.yml` and running a dry-run now.
 
-Install the Claude Code skill:
+### Install the skill
 
-Copy the `skill/politewatch` folder into one of these places:
-- Personal Claude skills: `~/.claude/skills/politewatch`
-- Or inside a project: `<repo>/.claude/skills/politewatch`
+Install the politewatch skill for any AI coding agent in one command:
 
 ```bash
-git clone https://github.com/Zune2004/politewatch
-cd politewatch
-
-# Personal install
-mkdir -p ~/.claude/skills
-cp -r skill/politewatch ~/.claude/skills/politewatch
-
-# Or project-local install
-mkdir -p .claude/skills
-cp -r skill/politewatch .claude/skills/politewatch
+pip install politewatch && politewatch install-skill
 ```
 
-Restart Claude Code so it picks up the skill. The skill asks before it installs the `politewatch` tool itself.
+For project-level installation, pass `--project`: `politewatch install-skill --project`.
 
-Without Claude, you can use politewatch as a plain CLI tool on your PC or server.
+#### Claude Code plugin
+
+```
+/plugin marketplace add Zune2004/politewatch
+/plugin install politewatch@politewatch
+```
+
+#### Other installers
+
+```bash
+npx skills add Zune2004/politewatch
+gh skill install Zune2004/politewatch politewatch
+```
+
+#### Manual copy paths
+
+Copy the `skills/politewatch` folder to your agent's skills directory:
+
+| Agent | User-level path | Project-level path |
+|---|---|---|
+| Claude Code | `~/.claude/skills/politewatch` | `.claude/skills/politewatch` |
+| OpenAI Codex CLI | `~/.agents/skills/politewatch` | `.agents/skills/politewatch` |
+| Gemini CLI | `~/.agents/skills/politewatch` | `.agents/skills/politewatch` |
+| GitHub Copilot CLI | `~/.agents/skills/politewatch` | `.github/skills/politewatch` |
+| Cursor | `~/.agents/skills/politewatch` | `.agents/skills/politewatch` |
+| opencode | `~/.agents/skills/politewatch` | `.opencode/skills/politewatch` |
+| Kilo Code | `~/.agents/skills/politewatch` | `.kilo/skills/politewatch` |
+| Cline | `~/.agents/skills/politewatch` | `.agents/skills/politewatch` |
+| Amp | `~/.agents/skills/politewatch` | `.agents/skills/politewatch` |
+| Goose | `~/.agents/skills/politewatch` | `.agents/skills/politewatch` |
+
+#### Aider (no skills)
+
+In `.aider.conf.yml`:
+
+```yaml
+read: [skills/politewatch/SKILL.md]
+```
+
+Without an AI agent, you can use politewatch as a plain CLI tool on your PC or server.
 
 ## Plays by the rules
 
@@ -66,7 +98,7 @@ If you own the site or have the owner's written permission, add `i_have_permissi
 - [Distill](https://distill.io/) or [Visualping](https://visualping.io/): hosted cloud monitors with point-and-click selection for non-technical users.
 - [urlwatch](https://github.com/thp/urlwatch): mature CLI with many filters and reporters (including built-in ntfy).
 
-politewatch is for users and agents who want polite, guarded monitoring: the rules guard is on by default, `new_links` puts the exact link in each alert, and the Claude Code skill in `skill/` sets up watches from plain descriptions.
+politewatch is for users and agents who want polite, guarded monitoring: the rules guard is on by default, `new_links` puts the exact link in each alert, and the agent skill in `skills/` sets up watches from plain descriptions.
 
 ## Install
 

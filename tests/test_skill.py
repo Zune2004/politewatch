@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tempfile
 from pathlib import Path
 
 import pytest
 
-from politewatch.cli import build_parser
+import politewatch
+from politewatch.cli import build_parser, main as cli_main
 from politewatch.config import ALLOWED_KEYS, ConfigError, load_watches
+from politewatch.skills import SKILL_FILES as EXPECTED_SKILL_FILES, get_skill_files, install_skill
 
 
-SKILL_DIR = Path(__file__).resolve().parents[1] / "skill" / "politewatch"
+SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "politewatch"
 SKILL_MD = SKILL_DIR / "SKILL.md"
 REFERENCE_MD = SKILL_DIR / "reference.md"
-SKILL_README = Path(__file__).resolve().parents[1] / "skill" / "README.md"
+SKILL_README = Path(__file__).resolve().parents[1] / "skills" / "README.md"
 
 # All skill files that may contain yaml fenced blocks.
 SKILL_FILES = [SKILL_MD, REFERENCE_MD, SKILL_README]
@@ -110,6 +113,24 @@ class TestFrontMatter:
         assert len(desc) < 1024, f"description is {len(desc)} chars"
 
 
+@pytest.fixture(scope="module")
+def parser_commands():
+    parser = build_parser()
+    cmds: set[str] = set()
+    for action in parser._actions:
+        if action.dest in ("help", "command"):
+            continue
+        cmds.add(action.dest)
+    subparsers = None
+    for action in parser._actions:
+        if getattr(action, "choices", None):
+            subparsers = action
+            break
+    if subparsers is not None and getattr(subparsers, "choices", None):
+        cmds |= set(subparsers.choices.keys())
+    return cmds
+
+
 class TestCommands:
     def _all_mentioned_commands(self):
         seen: list[str] = []
@@ -121,26 +142,9 @@ class TestCommands:
                     seen.append(token)
         return seen
 
-    @pytest.fixture(scope="class")
-    def _parser_commands(self):
-        parser = build_parser()
-        cmds: set[str] = set()
-        for action in parser._actions:
-            if action.dest in ("help", "command"):
-                continue
-            cmds.add(action.dest)
-        subparsers = None
-        for action in parser._actions:
-            if getattr(action, "choices", None):
-                subparsers = action
-                break
-        if subparsers is not None and getattr(subparsers, "choices", None):
-            cmds |= set(subparsers.choices.keys())
-        return cmds
-
-    def test_mentioned_commands_are_real_subcommands(self, _parser_commands):
+    def test_mentioned_commands_are_real_subcommands(self, parser_commands):
         for cmd in self._all_mentioned_commands():
-            assert cmd in _parser_commands, f"politewatch {cmd} is mentioned but not a real subcommand"
+            assert cmd in parser_commands, f"politewatch {cmd} is mentioned but not a real subcommand"
 
 
 class TestWatchKeys:
@@ -207,4 +211,179 @@ class TestSkillRules:
         assert (
             "without saving anything" not in text
         ), "reference.md must not contain 'without saving anything'"
+
+
+class TestSkillNeutral:
+    def test_skill_md_does_not_say_claude_unless_naming_claude_code(self):
+        text = SKILL_MD.read_text(encoding="utf-8")
+        claude_mentions = re.findall(r"\bClaude(?!\s+Code)\b", text)
+        assert not claude_mentions, f"SKILL.md mentions Claude without 'Code': {claude_mentions}"
+
+    def test_skill_instructions_written_to_you(self):
+        text = SKILL_MD.read_text(encoding="utf-8")
+        assert "you" in text.lower(), "SKILL.md instructions must be written to 'you'"
+
+
+class TestClaudePlugin:
+    def test_plugin_and_marketplace_json_valid_and_consistent(self):
+        root = Path(__file__).resolve().parents[1]
+        plugin_path = root / ".claude-plugin" / "plugin.json"
+        market_path = root / ".claude-plugin" / "marketplace.json"
+
+        assert plugin_path.is_file(), ".claude-plugin/plugin.json must exist"
+        assert market_path.is_file(), ".claude-plugin/marketplace.json must exist"
+
+        plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
+        market = json.loads(market_path.read_text(encoding="utf-8"))
+
+        tagline = "Phone alerts when a web page changes, respecting each site's robots.txt."
+
+        assert plugin.get("name") == "politewatch"
+        assert plugin.get("version") == politewatch.__version__
+        assert plugin.get("description") == tagline
+
+        assert market.get("name") == "politewatch"
+        assert market.get("owner", {}).get("name") == "Zune2004"
+        plugins_list = market.get("plugins")
+        assert isinstance(plugins_list, list) and len(plugins_list) >= 1
+        entry = plugins_list[0]
+        assert entry.get("name") == "politewatch"
+        assert entry.get("source") == "./"
+        assert entry.get("description") == tagline
+
+
+class TestPackageDataAndSkillsSource:
+    def test_pyproject_package_data_points_at_files(self):
+        root = Path(__file__).resolve().parents[1]
+        pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        assert "package-data" in pyproject_text
+        assert "skills/politewatch" in pyproject_text or "skill_data" in pyproject_text
+
+    def test_get_skill_files_loads_canonical_skill(self):
+        files = get_skill_files()
+        assert "SKILL.md" in files
+        assert "reference.md" in files
+        assert files["SKILL.md"] == SKILL_MD.read_text(encoding="utf-8")
+        assert files["reference.md"] == REFERENCE_MD.read_text(encoding="utf-8")
+
+
+class TestInstallSkill:
+    def test_install_skill_dry_run_writes_nothing(self, tmp_path, capsys):
+        rc = install_skill(dry_run=True, home=tmp_path)
+        assert rc == 0
+        captured = capsys.readouterr()
+        claude_path = tmp_path / ".claude" / "skills" / "politewatch"
+        agents_path = tmp_path / ".agents" / "skills" / "politewatch"
+        assert str(claude_path) in captured.out
+        assert str(agents_path) in captured.out
+        assert not claude_path.exists()
+        assert not agents_path.exists()
+
+    def test_install_skill_normal_writes_and_prints_paths(self, tmp_path, capsys):
+        rc = install_skill(home=tmp_path)
+        assert rc == 0
+        captured = capsys.readouterr()
+        claude_path = tmp_path / ".claude" / "skills" / "politewatch"
+        agents_path = tmp_path / ".agents" / "skills" / "politewatch"
+        assert str(claude_path) in captured.out
+        assert str(agents_path) in captured.out
+        assert (claude_path / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD.read_text(encoding="utf-8")
+        assert (claude_path / "reference.md").read_text(encoding="utf-8") == REFERENCE_MD.read_text(encoding="utf-8")
+        assert (agents_path / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD.read_text(encoding="utf-8")
+        assert (agents_path / "reference.md").read_text(encoding="utf-8") == REFERENCE_MD.read_text(encoding="utf-8")
+
+    def test_install_skill_already_up_to_date(self, tmp_path, capsys):
+        assert install_skill(home=tmp_path) == 0
+        capsys.readouterr()
+
+        rc = install_skill(home=tmp_path)
+        assert rc == 0
+        captured = capsys.readouterr()
+        claude_path = tmp_path / ".claude" / "skills" / "politewatch"
+        agents_path = tmp_path / ".agents" / "skills" / "politewatch"
+        assert f"{claude_path} already up to date" in captured.out
+        assert f"{agents_path} already up to date" in captured.out
+
+    def test_install_skill_differs_without_force_fails(self, tmp_path, capsys):
+        assert install_skill(home=tmp_path) == 0
+        capsys.readouterr()
+
+        claude_path = tmp_path / ".claude" / "skills" / "politewatch"
+        (claude_path / "SKILL.md").write_text("modified", encoding="utf-8")
+
+        rc = install_skill(home=tmp_path)
+        assert rc == 1
+        captured = capsys.readouterr()
+        assert f"{claude_path} exists and differs; use --force to replace it" in captured.out
+        assert (claude_path / "SKILL.md").read_text(encoding="utf-8") == "modified"
+
+    def test_install_skill_differs_with_force_replaces(self, tmp_path, capsys):
+        assert install_skill(home=tmp_path) == 0
+        capsys.readouterr()
+
+        claude_path = tmp_path / ".claude" / "skills" / "politewatch"
+        (claude_path / "SKILL.md").write_text("modified", encoding="utf-8")
+
+        rc = install_skill(home=tmp_path, force=True)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert str(claude_path) in captured.out
+        assert (claude_path / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD.read_text(encoding="utf-8")
+
+    def test_install_skill_project(self, tmp_path, capsys):
+        rc = install_skill(project=True, project_dir=tmp_path)
+        assert rc == 0
+        captured = capsys.readouterr()
+        claude_path = tmp_path / ".claude" / "skills" / "politewatch"
+        agents_path = tmp_path / ".agents" / "skills" / "politewatch"
+        assert str(claude_path) in captured.out
+        assert str(agents_path) in captured.out
+        assert (claude_path / "SKILL.md").is_file()
+        assert (agents_path / "SKILL.md").is_file()
+
+    def test_install_skill_cli_command(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv("POLITEWATCH_HOME", str(tmp_path))
+        rc = cli_main(["install-skill", "--dry-run"])
+        assert rc == 0
+        captured = capsys.readouterr()
+        claude_path = tmp_path / ".claude" / "skills" / "politewatch"
+        agents_path = tmp_path / ".agents" / "skills" / "politewatch"
+        assert captured.out == f"{claude_path}\n{agents_path}\n"
+
+
+class TestReadmeSkillSection:
+    def test_readme_skill_section_order(self):
+        root = Path(__file__).resolve().parents[1]
+        text = (root / "README.md").read_text(encoding="utf-8")
+
+        p_install = text.find("pip install politewatch && politewatch install-skill")
+        p_plugin = text.find("/plugin marketplace add Zune2004/politewatch")
+        p_npx = text.find("npx skills add Zune2004/politewatch")
+        p_table = text.find("Manual copy paths")
+        p_aider = text.find("Aider (no skills)")
+
+        assert p_install != -1, "README must mention 'pip install politewatch && politewatch install-skill'"
+        assert p_plugin != -1, "README must mention Claude Code plugin"
+        assert p_npx != -1, "README must mention other installers like npx skills"
+        assert p_table != -1, "README must have manual copy paths table"
+        assert p_aider != -1, "README must mention Aider fallback"
+
+        assert p_install < p_plugin < p_npx < p_table < p_aider, (
+            "Skill section items in README must appear in the required order: "
+            "install-skill -> plugin -> other installers -> manual copy table -> Aider"
+        )
+
+        table_start = text.find("| Agent | User-level path | Project-level path |")
+        assert table_start != -1
+        table_lines = []
+        for line in text[table_start:].splitlines():
+            line_str = line.strip()
+            if not line_str.startswith("|"):
+                break
+            if not set(line_str.replace("|", "").strip()) <= {"-", ":"}:
+                table_lines.append(line_str)
+        # First row is header, rest are rows
+        row_count = len(table_lines) - 1
+        assert 1 <= row_count <= 10, f"Table has {row_count} rows, must be at most 10 rows"
+
 

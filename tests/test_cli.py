@@ -56,7 +56,7 @@ def read_state(tmp_path):
 
 def test_version(capsys):
     assert cli.main(["--version"]) == 0
-    assert capsys.readouterr().out.strip() == "0.1.0"
+    assert capsys.readouterr().out.strip() == "0.1.1"
 
 
 def test_config_error_exits_2(tmp_path, clock):
