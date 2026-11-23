@@ -71,15 +71,14 @@ politewatch is for users and agents who want polite, guarded monitoring: the rul
 ## Install
 
 ```
-pip install git+https://github.com/Zune2004/politewatch
+pip install politewatch
 ```
 
-PyPI is not yet available.
 
 Browser watches need the optional extra and a Chromium download:
 
 ```
-pip install "politewatch[browser] @ git+https://github.com/Zune2004/politewatch"
+pip install "politewatch[browser]"
 python -m playwright install chromium
 ```
 
@@ -246,7 +245,7 @@ With no command, politewatch prints help and exits 0.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/Zune2004/politewatch/blob/main/LICENSE).
 
 ## Development
 

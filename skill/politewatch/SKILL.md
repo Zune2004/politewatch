@@ -26,7 +26,7 @@ politewatch --version
 
 If the command is missing or fails, tell the user:
 
-> politewatch is not installed. You can install it with `pip install git+https://github.com/Zune2004/politewatch`. Do you want me to run that install now?
+> politewatch is not installed. You can install it with `pip install politewatch`. Do you want me to run that install now?
 
 Only install after the user says yes.
 
