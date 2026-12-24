@@ -6,6 +6,11 @@ Phone alerts when a web page changes, respecting each site's robots.txt.
 
 Real output, recorded 2026-11-23.
 
+politewatch is a small command-line tool. You list pages in a text file, it checks them every 5 minutes (or slower, if you like), and it sends a push notification to your phone (through [ntfy](https://ntfy.sh/), Telegram, Discord or Slack) when something changes. It runs on your own PC or server, needs Python 3.10 or newer, and needs no account.
+
+- With an AI coding agent: [install the skill](#install-the-skill) and tell the agent what to watch.
+- Without one: go to [Install](#install) and [Quick start](#quick-start).
+
 ## Tell an agent what to watch
 
 > User: Tell me when https://www.python.org/downloads/ gets a new Python release.
@@ -65,7 +70,7 @@ In `.aider.conf.yml`:
 read: [skills/politewatch/SKILL.md]
 ```
 
-Without an AI agent, you can use politewatch as a plain CLI tool on your PC or server.
+`install-skill` changes nothing if an older, different copy is already there; add `--force` to replace it after an upgrade, or `--dry-run` to see the folders first.
 
 ## Plays by the rules
 
@@ -73,12 +78,11 @@ politewatch only notifies. It never buys, books, logs in, or fills forms.
 
 - It obeys `robots.txt` (RFC 9309) with `*` and `$` wildcards. Blank lines inside groups and percent-encoding are handled. Rules match the path as sent, including `;params`. Rules past the first 500 KiB of a `robots.txt` file are ignored, as RFC 9309 allows.
 - It refuses disallowed pages, including every redirect hop in both plain and browser mode.
-- In browser mode, every request (including the page itself, redirect hops, scripts, XHR, and frames) is checked against `robots.txt` before it is made, and service workers are blocked. It makes one plain pre-check first to check redirects and headers; a 4xx or 5xx on the pre-check backs off before the browser starts.
-- It waits at least 5 minutes between requests to one site (to within a second), or the site's `Crawl-delay` if that is larger. Every request, including each redirect hop and the browser pre-check, counts toward that host's 5-minute pacing. Pacing applies to `politewatch run`, `--dry-run`, and `check-url`. When waiting, `run` prints `waiting (site pacing, try again in N s)` or `waiting (back-off, try again in N s)`.
-- It sends an honest User-Agent: `politewatch/0.1 (+https://github.com/Zune2004/politewatch)`.
-- A `robots.txt` response of 401 or 403 means "stay away" (stricter than RFC 9309, on purpose); politewatch stays away and retries after 10 minutes, doubling up to 24 hours. A 429, 5xx, or network error means "try again in 10 minutes". Other 4xx responses mean "no rules".
-- It backs off on 403, 429, and 503 responses and on challenge pages (titles like "Just a moment", "Attention Required", or "captcha") in both plain and browser mode, doubling the pause from 10 minutes up to 6 hours. A site's own `Retry-After` header is honoured in full, up to 7 days. It never tries to get past a CAPTCHA, Cloudflare check, or login.
-- Output is safe on Windows when piped (no encoding crash).
+- In browser mode, every request (including the page itself, redirect hops, scripts, XHR, and frames) is checked against `robots.txt` before it is made, and service workers are blocked. A redirect of a POST, or of a request with an `Authorization` header to another host, is not followed. It makes one plain pre-check first to check redirects and headers; a 4xx or 5xx on the pre-check backs off before the browser starts.
+- It checks one site at most once every 5 minutes (to within a second), or once per `Crawl-delay` if that is larger. All watches on a site share this, and so do `run`, `--dry-run` and `check-url`. One check can take more than one request: `robots.txt` (once a day), a redirect inside the site, and in browser mode a plain pre-check plus the scripts and data the page itself loads. A redirect to another site counts as a check of that site too. While it waits, it prints `waiting (site pacing, try again in N s)` or `waiting (back-off, try again in N s)`.
+- It sends an honest User-Agent: `politewatch/0.2 (+https://github.com/Zune2004/politewatch)`.
+- A `robots.txt` response of 401 or 403 means "stay away" (stricter than RFC 9309, on purpose); politewatch stays away and retries after 10 minutes, doubling up to 24 hours. A 429 or any 5xx also waits 10 minutes, doubling up to 6 hours (or longer if `Retry-After` says so). A network error means "try again in 10 minutes". Other 4xx responses mean "no rules".
+- It backs off on 403, 429, and 503 responses and on challenge pages (titles like "Just a moment", "Attention Required", or "captcha") in both plain and browser mode, doubling the pause from 10 minutes up to 6 hours. A site's own `Retry-After` header is honoured in full, up to 7 days, on any error response. In browser mode, a page's own scripts do not reach a site that is in back-off either. It never tries to get past a CAPTCHA, Cloudflare check, or login.
 
 robots.txt is not the whole story: some sites' terms of use forbid automated access even where robots.txt allows it. Read the terms of a site before you watch it. You are responsible for what you watch.
 
@@ -86,11 +90,12 @@ If you own the site or have the owner's written permission, add `i_have_permissi
 
 ## What it is good for
 
+- A new item in a list, such as a job, a release or a blog post: `new_links`. Each alert carries the exact link.
 - Something back in stock, on a site whose terms allow monitoring (many shops' terms do not): `alert_when_appears: 'in stock'`.
-- A new item in a list, such as a job or a blog post: `new_links`; each alert carries the exact link.
-- A page that announces a date or a status: plain text diff, or `alert_when_appears`.
+- A page that announces a date or a status: no extra key (you get the changed lines), or `alert_when_appears`.
 - Your own site's status page, checked more often with `i_have_permission`.
-- A changelog or news page: `new_links` for new entries.
+
+It reads web pages. It does not read RSS feeds, PDFs or pages behind a login.
 
 ## When to use something else
 
@@ -102,12 +107,15 @@ politewatch is for users and agents who want polite, guarded monitoring: the rul
 
 ## Install
 
+You need Python 3.10 or newer.
+
 ```
 pip install politewatch
 ```
 
+If your terminal then says `politewatch` is not found, Python's scripts folder is not on your PATH. Use `python -m politewatch` instead; it does the same.
 
-Browser watches need the optional extra and a Chromium download:
+Only for pages that need JavaScript (`browser: true`), also install the browser part:
 
 ```
 pip install "politewatch[browser]"
@@ -116,20 +124,44 @@ python -m playwright install chromium
 
 ## Quick start
 
-1. Install the [ntfy](https://ntfy.sh/) app and subscribe to a topic. Pick a long random topic: anyone who knows it can read your notifications.
-2. Put `NTFY_TOPIC=...` in a `.env` file in the folder where you run politewatch. Run `politewatch test-notify`; your phone should get a test alert.
-3. Check the page and the robots verdict: `politewatch check-url https://www.python.org/downloads/` (saves only pacing and a 10-minute page cache). Add `--selector ".download-for-current-os"` to test a selector. Repeated `check-url` calls on the same URL within 10 minutes reuse a cached copy, so you can test selectors without extra network requests. You can pass `--state PATH` to specify the state file.
-4. Add a watch to `watches.yml`:
+Make a folder for your watches and run every command in it. politewatch reads `watches.yml` and `.env` from the current folder and keeps its memory in `state/`.
+
+1. **Set up your phone.** Install the [ntfy](https://ntfy.sh/) app and subscribe to a topic. Pick a long random name: anyone who knows it can read your notifications. Put it in a file called `.env`:
+
+   ```
+   NTFY_TOPIC=your-long-random-topic
+   ```
+
+   Run `politewatch test-notify`. Your phone should get a test alert.
+
+2. **Look at the page the way politewatch sees it:**
+
+   ```
+   politewatch check-url https://www.python.org/downloads/ --selector ".download-for-current-os"
+   ```
+
+   This prints the robots.txt verdict and the first 40 lines of text. `--selector` is optional; it keeps only one part of the page. The page is cached for 10 minutes, so you can try other selectors at once without a new request.
+
+3. **Write `watches.yml`:**
 
 ```yaml
 watches:
   - name: python-downloads
     url: "https://www.python.org/downloads/"
     selector: ".download-for-current-os"
-    every: 300
 ```
 
-5. Try it: `politewatch run --dry-run` prints what it would send and saves host contact pacing. After `check-url`, the same site is paced, so `run --dry-run` may print `waiting (site pacing, try again in N s)`; wait that long. Then `politewatch run` saves a baseline. Later runs alert on a real change.
+4. **Start it:**
+
+   ```
+   politewatch run --every 300
+   ```
+
+   The first check saves a baseline and sends nothing. After that you get an alert when the text changes. Stop it with Ctrl+C.
+
+If you see `waiting (site pacing, try again in N s)`, nothing is wrong: step 2 already contacted that site, and politewatch leaves 5 minutes between checks. Leave it running, or come back after that time. This is also why `check-url`, then `run --dry-run`, then `run` on the same site takes about 10 minutes.
+
+`politewatch run --dry-run` prints alerts instead of sending them and does not save a baseline. Before the first real `run` it can only show that the page is readable; afterwards it shows what would be sent. With watches on different pages of one site, a dry run checks only the first; use `--only NAME` to pick another.
 
 ## watches.yml reference
 
@@ -151,7 +183,14 @@ The top level must be a mapping with a `watches` list. Each watch is a mapping.
 
 Errors name the key that is wrong. Unknown top-level keys and unknown keys in a watch are errors. A missing or empty `name`, a duplicate name, a `url` that does not start with `http://` or `https://`, a non-list `ignore`, a `browser` that is not `true` or `false`, and a `priority` outside `1` to `5` are errors too. Syntax errors in a CSS `selector` or in regex strings (`ignore`, `alert_when_appears`, `alert_when_gone`, `new_links`) are reported as configuration errors naming the watch and the bad pattern.
 
-`new_links` cannot be combined with `alert_when_appears` or `alert_when_gone`; the error tells you to use two watches.
+How the keys behave:
+
+- With no `alert_...` or `new_links` key, every change in the text is an alert.
+- `alert_when_appears` alerts when the text was missing at the last check and is there now. If it is already there at the first check, you get no alert until it goes away and comes back; `run` tells you so when it saves the baseline. `'in stock'` also matches "not in stock", so look at the page text first.
+- `alert_when_gone` is the opposite: there at the last check, missing now.
+- Regexes ignore upper and lower case. A space also matches a line break, so `'in stock'` finds "in **stock**".
+- `new_links` cannot be combined with `alert_when_appears` or `alert_when_gone`; use two watches.
+- If you change the `url`, `selector`, `new_links` or `browser` of a watch, it saves a new baseline and does not alert for the edit. The watch is recognised by its `name`; a renamed watch starts again.
 
 Put regexes in single quotes in YAML:
 
@@ -179,15 +218,17 @@ Create a logon task (replace the path):
 schtasks /Create /SC ONLOGON /TN politewatch /TR "C:\path\to\politewatch.cmd" /RL LIMITED
 ```
 
-Or open Task Scheduler and add a task that runs `politewatch.cmd` at logon. `--log` creates the log file and its folder.
+If this says "Access is denied", run it from an administrator prompt, or open Task Scheduler and add a task that runs `politewatch.cmd` at logon. `--log` creates the log file and its folder; with it, nothing is printed on the screen.
 
 ### Linux and macOS
 
-cron, every 5 minutes:
+cron, every 5 minutes (use the full path that `which politewatch` prints):
 
 ```
 */5 * * * * cd /path/to/watches && /usr/local/bin/politewatch run --log state/politewatch.log
 ```
+
+cron can start a second early, and then a round prints `waiting` and the next one checks.
 
 Or a systemd user service. Save this as `~/.config/systemd/user/politewatch.service`:
 
@@ -228,7 +269,13 @@ Telegram:
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_CHAT_ID`
 
-Set one or both. politewatch sends to every channel that is configured. If none is configured, it reports an error. Real environment variables win over `.env`. The `.env` file is read from the current working directory, for local runs.
+Discord, Slack or your own server:
+
+- `WEBHOOK_URL`: a Discord or Slack incoming webhook address. Any other address gets a JSON POST with `title`, `message`, `url` and `priority`. Treat the address as a secret: anyone who has it can post there.
+
+Set one or more. politewatch sends to every channel that is configured. If none is configured, it reports an error. Real environment variables win over `.env`. The `.env` file is read from the current folder: one `NAME=value` per line. Keep it out of git.
+
+If an alert cannot be sent, politewatch prints `ALERT NOT SENT` and tries again at the next check (only "Watch OK again" is not repeated). A very long alert is cut and says `message cut`; open the page for the rest.
 
 ## Commands and exit codes
 
@@ -238,48 +285,49 @@ Set one or both. politewatch sends to every channel that is configured. If none 
 | `politewatch run` | check every watch once | 0 no watch failed, 1 a watch failed, 2 config error |
 | `politewatch run --only NAME` | check one watch | same |
 | `politewatch run --dry-run` | print alerts; send nothing, save pacing | same |
-| `politewatch run --every SECONDS` | loop; at least 30 seconds | same, in a loop |
+| `politewatch run --every SECONDS` | loop; at least 30 seconds. Each watch still keeps its own `every` | runs until Ctrl+C (130); 2 if `watches.yml` is wrong at the start. A later mistake in the file is printed and the loop goes on |
 | `politewatch run --log PATH` | append output to a file | same |
 | `politewatch run --watches PATH` | use another watches file (default `watches.yml`) | same |
 | `politewatch run --state PATH` | use another state file (default `state/state.json`) | same |
-| `politewatch check-url URL` | show the robots verdict and page text (saves only pacing and a 10-minute page cache) | 0 shown or robots-disallowed, 1 fetch or extract error |
+| `politewatch check-url URL` | show the robots verdict and page text (saves only pacing and a 10-minute page cache) | 0 shown, waiting or disallowed by robots.txt; 1 the site or its robots.txt could not be read, or the selector matched nothing; 2 bad URL or selector |
 | `politewatch check-url URL --selector CSS` | show only the matching part | same |
 | `politewatch check-url URL --browser` | render with Playwright first | same |
 | `politewatch check-url URL --state PATH` | use another state file (default `state/state.json`) | same |
 | `politewatch test-notify` | send one test notification | 0 success, 1 failure |
+| `politewatch install-skill` | copy the agent skill to your home folder (`--project`, `--dry-run`, `--force`) | 0 success, 1 a different copy exists |
 
 With no command, politewatch prints help and exits 0.
 
 ## Limits to know
 
-- It does not log in, fill forms, buy or book.
-- Without `browser: true`, it reads the HTML the server sends. It does not run JavaScript. Challenge pages cause back-off in plain and browser mode.
-- With `browser: true`, it renders in headless Chromium, skips images, media and fonts, and waits for the selector or for the page to settle. Every request (including the page itself, redirect hops, and sub-requests) is checked against `robots.txt` before it is made, and service workers are blocked. A 4xx or 5xx on the plain pre-check backs off before the browser starts.
-- Challenge pages (titles containing "Just a moment", "Attention Required", or "captcha") are not solved; they cause back-off in both plain and browser mode. It does not get past CAPTCHAs, Cloudflare checks or logins.
+- It does not log in, fill forms, buy or book, and it does not get past CAPTCHAs or Cloudflare checks. A challenge page (title with "Just a moment", "Attention Required" or "captcha") makes it back off.
+- Without `browser: true` it reads the HTML the server sends and runs no JavaScript. If `check-url` finds no text, try `check-url URL --browser`.
+- With `browser: true` it renders in headless Chromium, skips images, media and fonts, and waits for the selector or for the page to settle.
 - It compares text, not pixels. `script`, `style`, `noscript`, `template` and `svg` are removed, and whitespace is collapsed.
-- The first run saves a baseline and sends no alert.
-- Three failed checks in a row send a "Watch broken" alert. A later success sends "Watch OK again".
-- One watch crashing does not stop the others; unhandled errors are logged and remaining watches are checked.
-- A corrupt state file is renamed `*.corrupt-<timestamp>` and a fresh state started.
-- A robots.txt refusal sends one alert and is remembered. It does not fetch the page while the rule stands.
-- robots.txt rules match the path as sent, including `;params`.
-- If robots.txt is unavailable (429, 5xx or a network error), politewatch stays away, retries after 10 minutes, and counts the check as a failure.
-- A robots.txt response of 401 or 403 means the site refuses automated access; politewatch stays away and retries after 10 minutes, doubling up to 24 hours.
-- Rules past the first 500 KiB of a robots.txt file are ignored.
-- Pacing is per host: every request, including each redirect hop and the browser pre-check, counts toward that host's 5-minute pacing. Two watches on the same site alternate.
-- `i_have_permission` covers requests to the watch's own host only; other hosts are checked and paced normally.
-- When waiting, `run` prints `waiting (site pacing, try again in N s)` or `waiting (back-off, try again in N s)`.
-- Output is safe on Windows when piped (no encoding crash).
-- State stores up to 50,000 characters of text per watch.
-- ntfy and Telegram are the only channels.
-- No proxy or authentication settings.
-- Browser watches need Playwright and Chromium.
+- It compares the first 1,000,000 characters of a page and says so when a page is longer.
+- Watches on different pages of one site take turns: two pages are each checked about every 10 minutes, three every 15. Watches on the same `url` share one request, so they do not slow each other down (browser watches must also have the same `selector`).
+- Three failed checks in a row send one "Watch broken" alert. A later success sends "Watch OK again". One failing watch does not stop the others.
+- A robots.txt refusal sends one alert. politewatch does not fetch the page while the rule stands.
+- A corrupt state file is renamed `*.corrupt-<timestamp>` and a fresh one is started, so every watch saves a new baseline.
+- Run one politewatch per folder. Two at the same time overwrite each other's state.
+- ntfy, Telegram and one webhook (Discord, Slack or your own) are the only channels.
+- There are no proxy or login settings. Without `browser: true`, the usual `HTTP_PROXY` and `HTTPS_PROXY` environment variables work.
 
 ## Licence
 
 MIT. See [LICENSE](https://github.com/Zune2004/politewatch/blob/main/LICENSE).
 
+## Upgrading
+
+`pip install --upgrade politewatch`, then `politewatch install-skill --force` if you use the skill. Your `watches.yml`, `.env` and `state/` keep working. What changed is listed under [Releases](https://github.com/Zune2004/politewatch/releases).
+
 ## Development
 
-`python checks.py` runs the checks and tests.
+```
+git clone https://github.com/Zune2004/politewatch
+cd politewatch
+pip install -e . pytest
+python checks.py
+```
 
+`checks.py` runs the project checks and all tests. The tests need no network and no browser. Found a bug? [Open an issue](https://github.com/Zune2004/politewatch/issues) with the `check-url` output.

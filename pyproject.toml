@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "politewatch"
-version = "0.1.1"
+version = "0.2.0"
 description = "Phone alerts when a web page changes, respecting each site's robots.txt."
 readme = "README.md"
 keywords = ["website", "change detection", "monitor", "alerts", "ntfy", "robots.txt"]

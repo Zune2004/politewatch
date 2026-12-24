@@ -1,15 +1,20 @@
-"""Send alerts through ntfy and/or Telegram. Secrets are never printed."""
+"""Send alerts through ntfy, Telegram and webhooks. Secrets are never printed."""
 
 from __future__ import annotations
 
 import os
+import re
+from html import escape
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
+from .config import read_text_file
+
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
-NTFY_MAX_CHARS = 3800
-TELEGRAM_MAX_CHARS = 4000
+MAX_MESSAGE_BYTES = 3800
+TELEGRAM_MAX_BYTES = 4096
 
 
 def load_dotenv(path: Path, env: dict | None = None) -> None:
@@ -18,10 +23,52 @@ def load_dotenv(path: Path, env: dict | None = None) -> None:
     path = Path(path)
     if not path.exists():
         return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        name, sep, value = line.strip().partition("=")
-        if sep and not name.startswith("#"):
-            target.setdefault(name.strip(), value.strip().strip('"').strip("'"))
+    for line in read_text_file(path, errors="replace").splitlines():
+        name, sep, value = line.strip().removeprefix("export ").partition("=")
+        name = name.strip()
+        if not sep or not name or name.startswith("#"):
+            continue
+        quoted = value.strip()
+        if quoted[:1] in ("'", '"') and quoted.count(quoted[0]) > 1:
+            value = quoted[1:].partition(quoted[0])[0]
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        target.setdefault(name, value)
+
+
+def _cut_message(message: str, limit: int = MAX_MESSAGE_BYTES) -> str:
+    raw = message.encode("utf-8")
+    if len(raw) <= limit:
+        return message
+    marker = "message cut"
+    prefix = raw[:max(0, limit - len(marker) - 1)].decode("utf-8", errors="ignore")
+    head, newline, _tail = prefix.rpartition("\n")
+    # Cut at a line break, unless that would throw away most of one huge line.
+    prefix = head if newline and len(head) > len(prefix) // 2 else prefix
+    return f"{prefix.rstrip()}\n{marker}" if prefix else marker
+
+
+def _alert_text(title, message, url, *, max_bytes=None, max_chars=None, slack=False):
+    suffix = f"\n\n{url}" if url else ""
+    limit = MAX_MESSAGE_BYTES
+    if max_chars is not None:
+        # Reserve room for the cut marker even when the title is huge.
+        available = max_chars - len(suffix) - 2
+        if available < len("message cut"):
+            return (url or "")[:max_chars]
+        title = title[:available - len("message cut")]
+        limit = available - len(title)
+    prefix = f"{title}\n\n"
+    if max_bytes is not None:
+        limit = min(limit, max_bytes - len((prefix + suffix).encode("utf-8")))
+    text = prefix + _cut_message(message, limit)
+    return (escape(text, quote=False) if slack else text) + suffix
+
+
+def _channel_error(channel, exc):
+    # Exception text may contain the secret URL.
+    status = getattr(getattr(exc, "response", None), "status_code", "")
+    return f"{channel}: {type(exc).__name__} {status}".strip()
 
 
 def notify(title: str, message: str, url: str | None = None, priority: int = 4) -> list[str]:
@@ -35,7 +82,7 @@ def notify(title: str, message: str, url: str | None = None, priority: int = 4) 
         payload = {
             "topic": topic,
             "title": title,
-            "message": message[:NTFY_MAX_CHARS],
+            "message": _cut_message(message),
             "priority": priority,
             "tags": ["bell"],
         }
@@ -54,23 +101,46 @@ def notify(title: str, message: str, url: str | None = None, priority: int = 4) 
     bot = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if bot and chat:
-        text = f"{title}\n\n{message}" + (f"\n\n{url}" if url else "")
+        text = _alert_text(title, message, url, max_bytes=TELEGRAM_MAX_BYTES)
         try:
             requests.post(
                 f"https://api.telegram.org/bot{bot}/sendMessage",
-                json={"chat_id": chat, "text": text[:TELEGRAM_MAX_CHARS], "disable_web_page_preview": True},
+                json={"chat_id": chat, "text": text, "disable_web_page_preview": True},
                 timeout=20,
             ).raise_for_status()
             sent.append("telegram")
         except requests.RequestException as exc:
-            # The exception text would include the bot token in the URL; keep it out of logs.
-            errors.append(f"telegram: {type(exc).__name__} {getattr(exc.response, 'status_code', '')}".strip())
+            errors.append(_channel_error("telegram", exc))
+
+    hook = os.environ.get("WEBHOOK_URL", "").strip()
+    if hook:
+        channel = "webhook"
+        try:
+            address = urlsplit(hook)
+            host = address.hostname
+            if host in ("discord.com", "discordapp.com"):
+                channel = "discord"
+                payload = {
+                    "content": _alert_text(title, message, url, max_chars=2000),
+                    "allowed_mentions": {"parse": []},
+                }
+            elif host == "hooks.slack.com":
+                channel = "slack"
+                payload = {"text": _alert_text(title, message, url, slack=True)}
+            else:
+                payload = {"title": title, "message": _cut_message(message), "url": url, "priority": priority}
+            if address.scheme not in ("http", "https") or not host or address.port == 0:
+                raise requests.exceptions.InvalidURL()
+            requests.post(hook, json=payload, timeout=20).raise_for_status()
+            sent.append(channel)
+        except (requests.RequestException, ValueError) as exc:
+            errors.append(_channel_error(channel, exc))
 
     if not sent:
         if not errors:
             raise RuntimeError(
-                "No notification channel configured: set NTFY_TOPIC and/or "
-                "TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID"
+                "No notification channel configured: set NTFY_TOPIC, "
+                "TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID or WEBHOOK_URL"
             )
         raise RuntimeError("; ".join(errors))
     for error in errors:

@@ -21,6 +21,12 @@ def load_state(path: Path) -> dict:
         data = json.loads(text)
         if not isinstance(data, dict):
             raise ValueError("state JSON is not an object")
+        for key in ("pages", "hosts"):
+            entries = data.get(key, {})
+            if not isinstance(entries, dict):
+                raise ValueError(f"state {key!r} is not an object")
+            if any(not isinstance(entry, dict) for entry in entries.values()):
+                raise ValueError(f"state {key!r} contains an entry that is not an object")
         return data
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")

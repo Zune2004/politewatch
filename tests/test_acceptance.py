@@ -13,7 +13,7 @@ def package_sources():
 
 
 def test_version_matches_the_brief():
-    assert politewatch.__version__ == "0.1.1"
+    assert politewatch.__version__ == "0.2.0"
 
 
 def test_no_specific_website_words_in_the_package():
@@ -49,7 +49,7 @@ def test_every_required_module_exists():
 def test_pyproject_declares_the_expected_metadata():
     text = (PACKAGE.parent / "pyproject.toml").read_text(encoding="utf-8")
     assert 'name = "politewatch"' in text
-    assert 'version = "0.1.1"' in text
+    assert 'version = "0.2.0"' in text
     assert 'requires-python = ">=3.10"' in text
     assert "requests>=2.31" in text
     assert "beautifulsoup4>=4.12" in text

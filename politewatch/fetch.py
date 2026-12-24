@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import time
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from bs4.dammit import UnicodeDammit
+from urllib3.exceptions import LocationParseError
+from urllib3.util import parse_url
 
 from .rules import USER_AGENT, host_key, is_challenge, parse_retry_after
 
@@ -22,20 +26,25 @@ SKIPPED_RESOURCES = ("image", "media", "font")
 class FetchError(Exception):
     """A page could not be fetched (HTTP error, network error or challenge page)."""
 
-    def __init__(self, status, message: str, challenge: bool = False, retry_after=None):
+    def __init__(self, status, message: str, challenge: bool = False, retry_after=None, url=None):
         super().__init__(message)
         self.status = status
         self.challenge = challenge
         self.retry_after = retry_after
+        self.url = url
 
 
 class RobotsDisallowedError(FetchError):
     """A redirect target is forbidden by robots.txt."""
 
     def __init__(self, target_url: str, reason: str):
-        super().__init__(None, reason)
+        super().__init__(None, reason, url=target_url)
         self.target_url = target_url
         self.reason = reason
+
+
+class RobotsUnavailableError(FetchError):
+    """A target could not be checked because its robots.txt was unavailable."""
 
 
 class PacedError(FetchError):
@@ -44,8 +53,7 @@ class PacedError(FetchError):
     def __init__(self, url: str, retry_in: float, backoff: bool = False):
         host = host_key(url) or url
         kind = "back-off" if backoff else "site pacing"
-        super().__init__(None, f"waiting ({kind}, try again in {int(retry_in)} s) for {host}")
-        self.url = url
+        super().__init__(None, f"waiting ({kind}, try again in {int(retry_in)} s) for {host}", url=url)
         self.retry_in = int(retry_in)
         self.waiting_kind = kind
 
@@ -59,6 +67,16 @@ def _watch_for_url(watch: dict, url: str) -> dict:
     return target_watch
 
 
+def _check_target_robots(rules, url: str, watch: dict) -> None:
+    allowed, reason = rules.allowed(url, watch)
+    if not allowed:
+        robots = rules.robots_info(url)
+        if robots.get("status") == "unavailable" and not robots.get("refused"):
+            # The robots cache already tracks retries. This is not a page HTTP error.
+            raise RobotsUnavailableError(None, reason, url=url)
+        raise RobotsDisallowedError(url, reason)
+
+
 def _page_title(html: str | None) -> str | None:
     try:
         soup = BeautifulSoup(html or "", "html.parser")
@@ -66,6 +84,19 @@ def _page_title(html: str | None) -> str | None:
     except Exception:
         return None
     return title.get_text(" ", strip=True) if title else None
+
+
+def _redirect_target(url: str, location: str, hops: int) -> str:
+    if hops >= MAX_REDIRECTS:
+        raise FetchError(None, f"too many redirects (exceeded {MAX_REDIRECTS})", url=url)
+    try:
+        target = urljoin(url, location)
+        parts = parse_url(target)
+        if parts.scheme in ("http", "https") and parts.host:
+            return target
+    except (ValueError, LocationParseError):
+        pass
+    raise FetchError(None, f"invalid redirect Location {location!r}", url=url)
 
 
 def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response]:
@@ -76,18 +107,15 @@ def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response]:
     """
     current_url = watch["url"]
     redirects_followed = 0
-    previous_host = host_key(current_url)
+    contacted_hosts: set[str] = set()
 
     while True:
         target_watch = _watch_for_url(watch, current_url)
         if rules is not None and redirects_followed > 0:
-            allowed, reason = rules.allowed(current_url, target_watch)
-            if not allowed:
-                raise RobotsDisallowedError(current_url, reason)
+            _check_target_robots(rules, current_url, target_watch)
             hop_host = host_key(current_url)
-            # A redirect to another host is a new site contact and must be paced. A hop on
-            # the same host is the site moving us along within one page fetch.
-            due, why = (True, "due") if hop_host == previous_host else rules.due(
+            # Only the first hop to a host is a new site contact in this fetch.
+            due, why = (True, "due") if hop_host in contacted_hosts else rules.due(
                 current_url, target_watch
             )
             if not due:
@@ -105,39 +133,47 @@ def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response]:
                 timeout=REQUEST_TIMEOUT,
                 allow_redirects=False,
             )
-        except requests.RequestException as exc:
-            raise FetchError(None, f"request failed: {exc}") from exc
+        except (requests.RequestException, ValueError) as exc:
+            # requests parses the Location header itself and lets a plain ValueError out.
+            raise FetchError(None, f"request failed: {exc}", url=current_url) from exc
 
         if rules is not None:
             rules.record_attempt(current_url, watch=target_watch, at=start)
-        previous_host = host_key(current_url)
+        contacted_hosts.add(host_key(current_url))
 
         if response.status_code in REDIRECT_STATUSES:
             location = response.headers.get("Location")
             if location:
-                if redirects_followed >= MAX_REDIRECTS:
-                    raise FetchError(None, "too many redirects (exceeded 5)")
+                current_url = _redirect_target(current_url, location, redirects_followed)
                 redirects_followed += 1
-                current_url = urljoin(current_url, location)
                 continue
         return current_url, response
 
 
 def _plain(watch: dict, rules=None) -> tuple[str, int]:
     clock = getattr(rules, "clock", time.time)
-    _final_url, response = _resolve(watch, rules, clock)
+    final_url, response = _resolve(watch, rules, clock)
+    watch["final_url"] = final_url
+    status = response.status_code
+    retry_after = parse_retry_after(response.headers.get("Retry-After"), clock=clock)
+    if status >= 400:
+        raise FetchError(status, f"HTTP {status}", retry_after=retry_after, url=final_url)
 
-    if response.status_code >= 400:
-        raise FetchError(
-            response.status_code,
-            f"HTTP {response.status_code}",
-            retry_after=parse_retry_after(response.headers.get("Retry-After"), clock=clock),
-        )
-    if response.status_code == 200:
-        title = _page_title(response.text)
+    content_type = response.headers.get("Content-Type", "")
+    content = getattr(response, "content", None)
+    text = None
+    if content and not re.search(r"(?:^|;)\s*charset\s*=", content_type, re.IGNORECASE):
+        text = UnicodeDammit(content, is_html=True).unicode_markup
+    if text is None:
+        text = response.text
+    if status == 200:
+        title = _page_title(text)
         if is_challenge(title):
-            raise FetchError(response.status_code, f"challenge page: {title!r}", challenge=True)
-    return response.text, response.status_code
+            raise FetchError(
+                status, f"challenge page: {title!r}", challenge=True,
+                retry_after=retry_after, url=final_url,
+            )
+    return text, status
 
 
 def _browser(watch: dict, rules) -> tuple[str, int | None]:
@@ -157,15 +193,15 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
             precheck.status_code,
             f"HTTP {precheck.status_code}",
             retry_after=parse_retry_after(precheck.headers.get("Retry-After"), clock=clock),
+            url=final_url,
         )
     if rules is not None and host_key(final_url) != host_key(watch["url"]):
         target_watch = _watch_for_url(watch, final_url)
-        allowed, reason = rules.allowed(final_url, target_watch)
-        if not allowed:
-            raise RobotsDisallowedError(final_url, reason)
+        _check_target_robots(rules, final_url, target_watch)
 
     blocked_count = 0
     last_blocked_url = None
+    navigation_error = None
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -173,7 +209,7 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
                 page = browser.new_page(user_agent=USER_AGENT, service_workers="block")
 
                 def handle_route(route):
-                    nonlocal blocked_count, last_blocked_url
+                    nonlocal blocked_count, last_blocked_url, navigation_error
                     req = route.request
                     if req.resource_type in SKIPPED_RESOURCES:
                         route.abort()
@@ -181,44 +217,70 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
                     if rules is None or not req.url.startswith(("http://", "https://")):
                         route.continue_()
                         return
-                    req_watch = _watch_for_url(watch, req.url)
-                    allowed, _reason = rules.allowed(req.url, req_watch)
-                    if not allowed:
-                        blocked_count += 1
-                        last_blocked_url = req.url
+                    navigation = getattr(req, "is_navigation_request", lambda: False)()
+                    # Iframes navigate too, but a refused iframe must not fail the whole watch.
+                    in_iframe = getattr(getattr(req, "frame", None), "parent_frame", None) is not None
+                    target = req.url
+                    try:
+                        for hops in range(MAX_REDIRECTS + 1):
+                            target_watch = _watch_for_url(watch, target)
+                            if rules.backoff(target)[0]:
+                                raise PacedError(target, rules.wait_seconds(target, target_watch), backoff=True)
+                            _check_target_robots(rules, target, target_watch)
+
+                            start = clock()
+                            try:
+                                response = route.fetch(url=target, max_redirects=0)
+                            finally:
+                                rules.record_attempt(target, watch=target_watch, at=start)
+
+                            location = response.headers.get("location") or response.headers.get("Location")
+                            if response.status not in REDIRECT_STATUSES or not location:
+                                break
+                            previous, target = target, _redirect_target(target, location, hops)
+                            # route.fetch repeats the method, body and headers: never send a
+                            # POST on, or a page's Authorization header to another host.
+                            if getattr(req, "method", "GET") not in ("GET", "HEAD") or (
+                                host_key(target) != host_key(previous)
+                                and "authorization" in getattr(req, "headers", {})
+                            ):
+                                raise FetchError(None, "redirect not followed", url=target)
+                    except FetchError as exc:
+                        if isinstance(exc, RobotsDisallowedError):
+                            blocked_count += 1
+                            last_blocked_url = exc.target_url
+                        if navigation and not in_iframe:
+                            navigation_error = exc
                         route.abort()
                         return
-                    # Resolve the hop ourselves so a redirect into a disallowed path is
-                    # never requested: Chromium does not call this handler for redirect hops.
-                    start = clock()
-                    response = route.fetch(max_redirects=0)
-                    rules.record_attempt(req.url, watch=req_watch, at=start)
-                    if response.status in REDIRECT_STATUSES:
-                        location = response.headers.get("location") or response.headers.get(
-                            "Location"
-                        )
-                        if location:
-                            target_url = urljoin(req.url, location)
-                            target_watch = _watch_for_url(watch, target_url)
-                            target_allowed, _reason = rules.allowed(target_url, target_watch)
-                            if not target_allowed:
-                                blocked_count += 1
-                                last_blocked_url = target_url
-                                route.abort()
-                                return
-                    route.fulfill(response=response)
+                    except PlaywrightError:
+                        route.abort()
+                        return
+
+                    # Preserve the navigation URL so relative links use the final page as their base.
+                    if navigation and target != req.url:
+                        route.fulfill(status=302, headers={"location": target})
+                    else:
+                        route.fulfill(response=response)
 
                 page.route("**/*", handle_route)
-                response = page.goto(
-                    final_url, wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT_MS
-                )
-                status = response.status if response else None
-                if status is not None and status >= 400:
-                    raise FetchError(
-                        status,
-                        f"HTTP {status}",
-                        retry_after=parse_retry_after(response.headers.get("Retry-After"), clock=clock),
+                try:
+                    response = page.goto(
+                        final_url, wait_until="domcontentloaded", timeout=BROWSER_TIMEOUT_MS
                     )
+                except PlaywrightError:
+                    if navigation_error is not None:
+                        raise navigation_error
+                    raise
+                if isinstance(navigation_error, RobotsUnavailableError):
+                    raise navigation_error
+                status = response.status if response else None
+                headers = getattr(response, "headers", {})
+                retry_after = parse_retry_after(
+                    headers.get("retry-after") or headers.get("Retry-After"), clock=clock
+                )
+                if status is not None and status >= 400:
+                    raise FetchError(status, f"HTTP {status}", retry_after=retry_after, url=page.url)
                 if blocked_count > 0 and (
                     page.url.startswith("chrome-error://") or page.url == "about:blank"
                 ):
@@ -229,29 +291,33 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
                     )
                 if rules is not None and page.url != final_url:
                     target_watch = _watch_for_url(watch, page.url)
-                    allowed, reason = rules.allowed(page.url, target_watch)
-                    if not allowed:
-                        raise RobotsDisallowedError(page.url, reason)
-                if is_challenge(page.title()):
-                    raise FetchError(status, f"challenge page: {page.title()!r}", challenge=True)
-                if watch.get("selector"):
-                    page.wait_for_selector(
-                        watch["selector"], timeout=BROWSER_SELECTOR_TIMEOUT_MS
+                    _check_target_robots(rules, page.url, target_watch)
+                title = page.title()
+                if is_challenge(title):
+                    raise FetchError(
+                        status, f"challenge page: {title!r}", challenge=True,
+                        retry_after=retry_after, url=page.url,
                     )
-                else:
-                    try:
+                try:
+                    if watch.get("selector"):
+                        page.wait_for_selector(watch["selector"], timeout=BROWSER_SELECTOR_TIMEOUT_MS)
+                    else:
                         page.wait_for_load_state("networkidle", timeout=BROWSER_IDLE_TIMEOUT_MS)
-                    except PlaywrightError:
-                        pass  # busy pages never go idle; use what has loaded
+                except PlaywrightError:
+                    pass  # Use the loaded content and let text extraction check the selector.
+                if isinstance(navigation_error, RobotsUnavailableError):
+                    raise navigation_error
                 if blocked_count > 0:
                     print(f"  blocked {blocked_count} requests disallowed by robots.txt")
+                watch["final_url"] = page.url
                 return page.content(), status
             finally:
                 browser.close()
     except FetchError:
         raise
     except PlaywrightError as exc:
-        raise FetchError(None, f"browser failed: {str(exc).splitlines()[0]}") from exc
+        message = str(exc).partition("\n")[0]
+        raise FetchError(None, f"browser failed: {message}", url=final_url) from exc
 
 
 def fetch_page(watch: dict, rules) -> tuple[str, int | None]:

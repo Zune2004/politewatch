@@ -90,6 +90,8 @@ class FakeRoute:
     def fetch(self, **kwargs):
         if self.error:
             raise self.error
+        if kwargs.get("url", self.request.url) != self.request.url:
+            return RouteResponse()  # the redirect target itself answers 200
         return self.response or RouteResponse()
 
     def fulfill(self, response=None):
@@ -415,7 +417,7 @@ def test_n8_cp1252_stdout_does_not_crash(monkeypatch):
     print("▼ →")
     stream.flush()
 
-    assert raw.getvalue().decode("utf-8").replace("\r\n", "\n").strip() == "0.1.1\n▼ →"
+    assert raw.getvalue().decode("utf-8").replace("\r\n", "\n").strip() == "0.2.0\n▼ →"
 
 
 # ---------------------------------------------------------------------------

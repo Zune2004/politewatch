@@ -2,7 +2,7 @@
 name: politewatch
 description: >
   Set up politewatch watches and alerts, or check a page (saves only pacing and a 10-minute page cache).
-  politewatch watches web pages and sends a phone alert (ntfy or Telegram) when the page changes,
+  politewatch watches web pages and sends an alert (ntfy, Telegram, Discord, Slack or a webhook) when the page changes,
   and it keeps to each site's rules (robots.txt with wildcards, 5 min per site, honest User-Agent,
   back-off, never logs in or gets past a CAPTCHA). Use it when a user says "alert me / notify me / ping me /
   tell me when ... changes, is back in stock, goes on sale, a new ... is posted, a page updates". It never
@@ -42,6 +42,7 @@ Read the output:
 
 - If `robots.txt: disallowed`, stop. Tell the user the site asks automated tools not to read that page, quote the exact rule line from the output, and suggest the site's own options: its alert/notify button, newsletter, RSS feed, official API, or app notifications. Never suggest a workaround.
 - If robots.txt answers HTTP 401 or 403, the site refuses automated access. Stop.
+- If `robots.txt: unavailable`, the site could not be reached. Check the URL for a typo first; otherwise try again later. This is not a refusal.
 - Only if the user says they own the site or have the owner's **written** permission, add `i_have_permission: "<who, when>"` to the watch. Note that permission applies to the watch's own host only. Otherwise do not proceed for that page.
 
 ## c. Remind the user once, briefly
@@ -59,7 +60,7 @@ If the user has not checked the terms, or the terms forbid automated access or m
 - `"just this part of the page"` → a `selector`. Use `politewatch check-url <url> --selector "<css>"` to test it first; prefer stable ids/classes over long paths. Repeated `check-url` calls on the same URL within 10 minutes reuse a cached copy and make no new network request, so you can tune selectors quickly.
 - Everything else → plain diff of the page text (no special key).
 
-Use `browser: true` only when `check-url` shows the text is missing without a browser. If you need a browser for testing, run `politewatch check-url <url> --browser` first, then add `browser: true` to the watch.
+Use `browser: true` only when `check-url` shows the text is missing without a browser. If you need a browser for testing, run `politewatch check-url <url> --browser` first (it is a new request, so it may print `waiting`; wait that long), then add `browser: true` to the watch.
 
 ## e. Write the watch to `watches.yml`
 
@@ -86,7 +87,7 @@ Run:
 politewatch run --only "<name>" --dry-run
 ```
 
-Read the output. If the dry-run says waiting, tell the user the time and come back, do not retry sooner. If the watch failed, fix the YAML and run the dry-run again. Do not skip this step.
+Read the output. If the dry-run says waiting, tell the user the time and come back, do not retry sooner. If the output says the text is `already on the page` (or, for `alert_when_gone`, `not on the page`), the watch would not alert yet: check that the regex matches only what the user means. If the watch failed, fix the YAML and run the dry-run again. Do not skip this step.
 
 ## g. Notifications
 
@@ -96,7 +97,7 @@ If `politewatch test-notify` fails, walk the user through ntfy setup:
 - Use a long random topic. Anyone who knows the topic can read the notifications, so treat it like a shared inbox.
 - Never print or repeat the topic or any token back to the user or into a shared channel.
 
-Telegram is another option; follow the same "set it in `.env`, never repeat secrets" rule.
+Telegram (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) and Discord, Slack or any webhook (`WEBHOOK_URL`) are other options; follow the same "set it in `.env`, never repeat secrets" rule.
 
 ## h. Keeping it running
 
@@ -117,6 +118,7 @@ Running on GitHub Actions is possible at the user's own risk, see the README.
 Tell the user plainly:
 
 - The first run saves a baseline. It does not send an alert.
+- Changing the `url`, `selector`, `new_links` or `browser` of a watch saves a new baseline.
 - Later runs send an alert when the watched part actually changes.
 - After 3 failed checks in a row, politewatch sends a "Watch broken" alert.
 - If a site's robots.txt starts disallowing the page, politewatch sends one refusal alert and does not fetch the page while it stays disallowed.

@@ -28,7 +28,7 @@ def install_robots(monkeypatch, text="", status=200):
 
 
 def test_user_agent_names_the_tool():
-    assert USER_AGENT.startswith("politewatch/0.1")
+    assert USER_AGENT.startswith("politewatch/0.2")
     assert "github.com/Zune2004/politewatch" in USER_AGENT
 
 

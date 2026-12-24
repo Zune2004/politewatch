@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import difflib
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
 MAX_DIFF_LINES = 12
-MAX_STORED_CHARS = 50_000
+MAX_STORED_CHARS = 1_000_000
 REMOVED_TAGS = ("script", "style", "noscript", "template", "svg")
 IGNORED_SCHEMES = ("#", "javascript:", "mailto:", "tel:")
 
@@ -44,16 +44,34 @@ def extract_text(html: str, selector: str | None) -> str:
     return "\n".join(lines)
 
 
+def _text_regex(pattern: str) -> re.Pattern[str]:
+    flexible = re.sub(
+        r"\\.| ", lambda token: r"\s" if token[0] in (" ", r"\ ") else token[0], pattern
+    )
+    try:
+        return re.compile(flexible, re.IGNORECASE)
+    except re.error:
+        # A space can be part of regex syntax, such as a range in [ -~].
+        return re.compile(pattern, re.IGNORECASE)
+
+
+def matches(pattern: str, text: str) -> bool:
+    return _text_regex(pattern).search(text) is not None
+
+
 def apply_ignores(text: str, patterns: list[str]) -> str:
     for pattern in patterns:
-        text = re.sub(pattern, "", text, flags=re.IGNORECASE)
+        text = _text_regex(pattern).sub("", text)
     return "\n".join(line.strip() for line in text.splitlines() if line.strip())
 
 
 def diff_summary(old: str, new: str) -> str:
     out = []
-    for line in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0):
-        if line.startswith(("+++", "---", "@@")):
+    diff = difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)
+    next(diff, None)
+    next(diff, None)
+    for line in diff:
+        if line.startswith("@@"):
             continue
         out.append(line)
     if len(out) > MAX_DIFF_LINES:
@@ -66,12 +84,26 @@ def extract_links(html: str, selector: str | None, pattern: str, base_url: str) 
     regex = re.compile(pattern, flags=re.IGNORECASE)
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for node in _nodes(_soup(html), selector):
-        for anchor in node.find_all("a", href=True):
+    soup = _soup(html)
+    base = soup.find("base", href=True)
+    if base:
+        try:
+            base_url = urljoin(base_url, base["href"])
+        except ValueError:
+            pass
+    for node in _nodes(soup, selector):
+        anchors = node.find_all("a", href=True)
+        if node.name == "a" and node.has_attr("href"):
+            anchors.insert(0, node)
+        for anchor in anchors:
             href = anchor["href"].strip()
             if not href or href.startswith(IGNORED_SCHEMES):
                 continue
-            url = urljoin(base_url, href)
+            try:
+                url = urljoin(base_url, href)
+                urlsplit(url)
+            except ValueError:
+                continue
             if url in seen:
                 continue
             text = " ".join(anchor.get_text(" ").split())
@@ -83,9 +115,10 @@ def extract_links(html: str, selector: str | None, pattern: str, base_url: str) 
 
 def new_links(watch: dict, html: str) -> list[tuple[str, str]]:
     pattern = watch.get("new_links")
-    if not pattern:
+    if pattern is None:
         return []
-    return extract_links(html, watch.get("selector"), pattern, watch["url"])
+    base_url = watch.get("final_url") or watch["url"]
+    return extract_links(html, watch.get("selector"), pattern, base_url)
 
 
 def format_new_links(fresh: list[tuple[str, str]]) -> str | None:
@@ -105,13 +138,10 @@ def evaluate(watch: dict, old: str, new: str) -> str | None:
     if not appears and not gone:
         return diff_summary(old, new)
 
-    def found(pattern: str, text: str) -> bool:
-        return re.search(pattern, text, flags=re.IGNORECASE) is not None
-
     reasons = []
-    if appears and found(appears, new) and not found(appears, old):
+    if appears and matches(appears, new) and not matches(appears, old):
         reasons.append(f'Now shows "{appears}"')
-    if gone and found(gone, old) and not found(gone, new):
+    if gone and matches(gone, old) and not matches(gone, new):
         reasons.append(f'No longer shows "{gone}"')
     if not reasons:
         return None

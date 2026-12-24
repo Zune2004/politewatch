@@ -32,20 +32,22 @@ All commands below are subcommands of `politewatch` (`politewatch.cli.build_pars
 | `politewatch run` | check every watch once (loop with `--every`) | `0` if no watch failed, `1` if a watch failed, `2` on config error |
 | `politewatch run --only "<name>"` | check only one named watch | same as `run` |
 | `politewatch run --dry-run` | print alerts; send nothing, save pacing | same as `run` |
-| `politewatch run --every <seconds>` | keep running every N seconds; must be at least 30 | same, in a loop |
+| `politewatch run --every <seconds>` | keep running every N seconds; must be at least 30 | runs until Ctrl+C (`130`); `2` if the watches file is wrong at the start, a later mistake is printed and the loop goes on |
 | `politewatch run --log <path>` | append output to a log file (its folder is created) | same |
 | `politewatch run --watches <path>` | use a different watches file (default `watches.yml`) | same |
 | `politewatch run --state <path>` | use a different state file (default `state/state.json`) | same |
-| `politewatch check-url <url>` | show the robots verdict and page text (saves only pacing and a 10-minute page cache) | `0` if fetched and shown, `1` on fetch/extract error, `0` when robots.txt disallows (no error) |
+| `politewatch check-url <url>` | show the robots verdict and page text (saves only pacing and a 10-minute page cache) | `0` if shown, waiting, or disallowed by robots.txt; `1` if the site or its robots.txt could not be read or the selector matched nothing; `2` on a bad URL or selector |
 | `politewatch check-url <url> --selector "<css>"` | show only the part matched by the CSS selector | same |
 | `politewatch check-url <url> --browser` | render the page with Playwright before showing it | same |
 | `politewatch check-url <url> --state <path>` | use a different state file (default `state/state.json`) | same |
 | `politewatch test-notify` | send one test notification | `0` on success, `1` if the notification failed |
 | `politewatch install-skill` | install skill files for AI coding agents (`--project`, `--dry-run`, `--force`) | `0` on success, `1` on error |
 
-`run --every` accepts at least 30 seconds. The CLI also enforces `--every` at least 30 seconds even when the watch-level minimum differs.
+`run --every` sets how often a round starts. Each watch still keeps its own `every`.
 
-Repeated calls to `politewatch check-url` for the same URL within 10 minutes reuse a locally cached copy from `state/check-url-cache/` without making new network requests. If not cached, the site's pacing is enforced. A 401 or 403 on `robots.txt` means the site refuses automated access.
+In a regex, a space also matches a line break, and case is ignored. Changing the `url`, `selector`, `new_links` or `browser` of a watch saves a new baseline without an alert.
+
+Repeated calls to `politewatch check-url` for the same URL within 10 minutes reuse a locally cached copy from `state/check-url-cache/` without making new network requests (plain and `--browser` copies are separate). If not cached, the site's pacing is enforced. A 401 or 403 on `robots.txt` means the site refuses automated access.
 
 ## what the skill steps map to
 

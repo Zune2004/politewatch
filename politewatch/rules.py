@@ -14,8 +14,11 @@ from datetime import timezone
 from urllib.parse import quote, urlsplit
 
 import requests
+from requests.utils import requote_uri
+from urllib3.exceptions import LocationParseError
+from urllib3.util import parse_url
 
-USER_AGENT = "politewatch/0.1 (+https://github.com/Zune2004/politewatch)"
+USER_AGENT = "politewatch/0.2 (+https://github.com/Zune2004/politewatch)"
 PRODUCT_TOKEN = "politewatch"
 HOST_GAP_SECONDS = 300
 GAP_TOLERANCE_SECONDS = 1.0
@@ -42,6 +45,8 @@ def host_key(url: str) -> str:
     host = (parts.hostname or "").lower()
     if host.endswith("."):
         host = host.rstrip(".")
+    if ":" in host:
+        host = f"[{host}]"
     try:
         port = parts.port
     except ValueError:
@@ -184,15 +189,14 @@ def _parse_robots(text: str) -> list[_RobotsGroup]:
                 current = _RobotsGroup()
                 in_rules = False
             current.agents.append(value.lower())
-        elif current and current.agents:
+        elif current and current.agents and field in ("allow", "disallow", "crawl-delay"):
             in_rules = True
             if field in ("allow", "disallow"):
                 current.rules.append((field, value))
-            elif field == "crawl-delay":
-                try:
-                    current.crawl_delay = float(value)
-                except ValueError:
-                    pass
+            else:
+                delay = Rules._finite_non_negative(value)
+                if delay is not None:
+                    current.crawl_delay = delay
 
     if current and current.agents:
         groups.append(current)
@@ -225,9 +229,12 @@ def _compiled_rules(groups: list[_RobotsGroup]) -> tuple[list[tuple[str, str]], 
 def _match_compiled_rules(
     compiled_rules: list[tuple[str, str]], url: str
 ) -> tuple[bool, str, float | None]:
-    parts = urlsplit(url)
-    host = host_key(url)
-    # urlsplit keeps ';path-parameters' inside .path, exactly as requests sends them.
+    try:
+        # As sent: requests decodes %2e to '.', and servers then resolve '..'.
+        parts = parse_url(requote_uri(url))
+        host = host_key(url)
+    except (LocationParseError, ValueError):
+        return False, f"cannot match robots.txt for invalid URL: {url!r}", None
     path = parts.path or "/"
     if path == "/robots.txt":
         return True, f"robots.txt from {host} allows /robots.txt", None
@@ -294,9 +301,9 @@ class Rules:
                 headers={"User-Agent": USER_AGENT},
                 timeout=ROBOTS_TIMEOUT,
             )
-        except requests.RequestException as exc:
+        except (requests.RequestException, ValueError) as exc:  # ValueError: malformed redirect
             return {"status": "unavailable", "error": str(exc)}
-        if response.status_code in (429, 503):
+        if response.status_code == 429 or response.status_code >= 500:
             return {
                 "status": "unavailable",
                 "code": response.status_code,
@@ -304,8 +311,6 @@ class Rules:
                     response.headers.get("Retry-After"), clock=self.clock
                 ),
             }
-        if response.status_code >= 500:
-            return {"status": "unavailable", "code": response.status_code}
         if response.status_code in (401, 403):
             # Deliberately stricter than RFC 9309: the owner rule is "never break a site's rules";
             # a site whose edge answers 401/403 to our robots.txt request is refusing us.
@@ -363,7 +368,7 @@ class Rules:
                     ROBOTS_UNAVAILABLE_CACHE_SECONDS * (2 ** (level - 1)),
                     ROBOTS_REFUSAL_CAP_SECONDS,
                 )
-            elif fresh.get("code") in (429, 503):
+            elif fresh.get("code") == 429 or (fresh.get("code") or 0) >= 500:
                 our_pause = min(
                     ROBOTS_UNAVAILABLE_CACHE_SECONDS * (2 ** (level - 1)),
                     ROBOTS_UNAVAILABLE_CAP_SECONDS,

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import codecs
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
+
+import soupsieve
 
 import yaml
 
@@ -30,12 +34,45 @@ class ConfigError(Exception):
     """The watches file is missing or does not follow the schema."""
 
 
+def read_text_file(path: Path, errors: str = "strict") -> str:
+    raw = path.read_bytes()
+    encoding = "utf-16" if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig"
+    return raw.decode(encoding, errors=errors)
+
+
+def validate_url(url, label: str = "URL") -> None:
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        raise ConfigError(f"{label} must start with http:// or https://: {url!r}")
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname if parts.port != 0 else None
+    except ValueError:
+        host = None
+    if not host or not host.strip(".") or re.search(r"[\s\x00-\x1f\x7f-\x9f]", url):
+        raise ConfigError(f"{label} must have a usable host and no spaces or control characters: {url!r}")
+
+
+def validate_selector(selector, label: str = "'selector'") -> None:
+    if selector is None:
+        return
+    if not isinstance(selector, str):
+        raise ConfigError(f"{label} must be a CSS selector string")
+    try:
+        soupsieve.compile(selector)
+    except (soupsieve.SelectorSyntaxError, NotImplementedError) as exc:
+        raise ConfigError(f"bad selector for {label}: {exc}") from exc
+
+
 def load_watches(path: Path) -> list[dict]:
     path = Path(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_text_file(path)
     except FileNotFoundError as exc:
         raise ConfigError(f"watches file not found: {path}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"could not decode {path}; save the file as UTF-8") from exc
+    except OSError as exc:
+        raise ConfigError(f"could not read {path}: {exc}") from exc
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
@@ -44,7 +81,7 @@ def load_watches(path: Path) -> list[dict]:
         data = {}
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: the top level must be a mapping with a 'watches' list")
-    for key in sorted(set(data) - {"watches"}):
+    for key in sorted(set(data) - {"watches"}, key=str):
         raise ConfigError(f"unknown top-level key {key!r}")
     watches = data.get("watches")
     if watches is None:
@@ -60,7 +97,7 @@ def _validate(raw, index: int, seen: set[str]) -> dict:
         raise ConfigError(f"watch #{index} must be a mapping")
     name = raw.get("name")
     label = name if isinstance(name, str) and name.strip() else f"#{index}"
-    for key in sorted(set(raw) - ALLOWED_KEYS):
+    for key in sorted(set(raw) - ALLOWED_KEYS, key=str):
         raise ConfigError(f"unknown key {key!r} in watch {label!r}")
     if not isinstance(name, str) or not name.strip():
         raise ConfigError(f"watch {label!r} needs a non-empty 'name'")
@@ -69,18 +106,8 @@ def _validate(raw, index: int, seen: set[str]) -> dict:
     seen.add(name)
 
     url = raw.get("url")
-    if not isinstance(url, str) or not re.match(r"^https?://", url):
-        raise ConfigError(f"watch {name!r} needs a 'url' starting with http:// or https://")
-
-    selector = raw.get("selector")
-    if selector is not None:
-        if not isinstance(selector, str):
-            raise ConfigError(f"'selector' in watch {name!r} must be a CSS selector string")
-        import soupsieve
-        try:
-            soupsieve.compile(selector)
-        except Exception as exc:
-            raise ConfigError(f"bad selector for 'selector' in watch {name!r}: {exc}") from exc
+    validate_url(url, f"'url' in watch {name!r}")
+    validate_selector(raw.get("selector"), f"'selector' in watch {name!r}")
 
     browser = raw.get("browser", False)
     if not isinstance(browser, bool):
@@ -92,7 +119,7 @@ def _validate(raw, index: int, seen: set[str]) -> dict:
     for item in ignore:
         try:
             re.compile(item)
-        except re.error as exc:
+        except (re.error, OverflowError) as exc:
             raise ConfigError(f"bad regex for 'ignore' in watch {name!r}: {exc}") from exc
 
     for key in REGEX_KEYS:
@@ -103,10 +130,10 @@ def _validate(raw, index: int, seen: set[str]) -> dict:
             raise ConfigError(f"'{key}' in watch {name!r} must be a regex string")
         try:
             re.compile(pattern)
-        except re.error as exc:
+        except (re.error, OverflowError) as exc:
             raise ConfigError(f"bad regex for '{key}' in watch {name!r}: {exc}") from exc
 
-    if raw.get("new_links") and (raw.get("alert_when_appears") or raw.get("alert_when_gone")):
+    if raw.get("new_links") is not None and (raw.get("alert_when_appears") or raw.get("alert_when_gone")):
         raise ConfigError(
             f"watch {name!r} cannot combine 'new_links' with 'alert_when_appears' or 'alert_when_gone'; use two watches"
         )
