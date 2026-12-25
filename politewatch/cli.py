@@ -217,7 +217,7 @@ def run_round(args, clock) -> int:
     if args.only is not None and args.only not in names:
         raise ConfigError(f"no watch named {args.only!r}")
     if not watches:
-        print(f"no watches in {args.watches}")
+        print(f"no watches in {args.watches}: add one under `watches:` (example: README, Quick start)")
         return 0
     initial_state = load_state(args.state)
     state = copy.deepcopy(initial_state)

@@ -23,10 +23,11 @@ politewatch is a small command-line tool. You list pages in a text file, it chec
 
 ### Install the skill
 
-Install the politewatch skill for any AI coding agent in one command:
+Install the politewatch skill for any AI coding agent in two commands:
 
 ```bash
-pip install politewatch && politewatch install-skill
+pip install politewatch
+politewatch install-skill
 ```
 
 For project-level installation, pass `--project`: `politewatch install-skill --project`.
@@ -114,7 +115,7 @@ You need Python 3.10 or newer.
 pip install politewatch
 ```
 
-If your terminal then says `politewatch` is not found, Python's scripts folder is not on your PATH. Use `python -m politewatch` instead; it does the same.
+If your terminal then says `politewatch` is not found, Python's scripts folder is not on your PATH. Use `python -m politewatch` instead; it does the same. If that says `No module named politewatch`, the install did not finish or went to another Python: run `python -m pip install politewatch` and try again.
 
 Only for pages that need JavaScript (`browser: true`), also install the browser part:
 

@@ -356,13 +356,13 @@ class TestReadmeSkillSection:
         root = Path(__file__).resolve().parents[1]
         text = (root / "README.md").read_text(encoding="utf-8")
 
-        p_install = text.find("pip install politewatch && politewatch install-skill")
+        p_install = text.find("pip install politewatch\npolitewatch install-skill")
         p_plugin = text.find("/plugin marketplace add Zune2004/politewatch")
         p_npx = text.find("npx skills add Zune2004/politewatch")
         p_table = text.find("Manual copy paths")
         p_aider = text.find("Aider (no skills)")
 
-        assert p_install != -1, "README must mention 'pip install politewatch && politewatch install-skill'"
+        assert p_install != -1, "README must mention 'pip install politewatch\npolitewatch install-skill'"
         assert p_plugin != -1, "README must mention Claude Code plugin"
         assert p_npx != -1, "README must mention other installers like npx skills"
         assert p_table != -1, "README must have manual copy paths table"
