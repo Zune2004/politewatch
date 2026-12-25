@@ -228,7 +228,7 @@ def test_dry_run_prints_alerts_and_saves_nothing(tmp_path, clock, monkeypatch, a
     state = read_state(tmp_path)
     assert "hosts" in state
     assert "pages" not in state or not state["pages"]
-    assert "baseline saved" in capsys.readouterr().out
+    assert "baseline not saved (dry run)" in capsys.readouterr().out
 
 
 def test_dry_run_prints_the_change(tmp_path, clock, monkeypatch, allow_robots, capsys):

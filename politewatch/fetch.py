@@ -12,7 +12,7 @@ from bs4.dammit import UnicodeDammit
 from urllib3.exceptions import LocationParseError
 from urllib3.util import parse_url
 
-from .rules import USER_AGENT, host_key, is_challenge, parse_retry_after
+from .rules import BLOCK_STATUSES, USER_AGENT, host_key, is_challenge, parse_retry_after
 
 REQUEST_TIMEOUT = 30
 BROWSER_TIMEOUT_MS = 60_000
@@ -99,7 +99,20 @@ def _redirect_target(url: str, location: str, hops: int) -> str:
     raise FetchError(None, f"invalid redirect Location {location!r}", url=url)
 
 
-def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response]:
+def _header(headers, name: str) -> str | None:
+    if not headers:
+        return None
+    val = headers.get(name)
+    if val is not None:
+        return val
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target:
+            return value
+    return None
+
+
+def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response, bool]:
     """GET the watch URL, following redirects politely.
 
     Every request is recorded against the host it went to, and a hop to a host
@@ -108,6 +121,7 @@ def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response]:
     current_url = watch["url"]
     redirects_followed = 0
     contacted_hosts: set[str] = set()
+    cond = None if watch.get("browser") else watch.get("_conditional")
 
     while True:
         target_watch = _watch_for_url(watch, current_url)
@@ -125,11 +139,21 @@ def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response]:
                     backoff=why.startswith("waiting (back-off"),
                 )
 
+        headers = {"User-Agent": USER_AGENT}
+        sent_validators = False
+        if cond and current_url == cond.get("url"):
+            if cond.get("etag"):
+                headers["If-None-Match"] = cond["etag"]
+                sent_validators = True
+            if cond.get("last_modified"):
+                headers["If-Modified-Since"] = cond["last_modified"]
+                sent_validators = True
+
         start = clock()
         try:
             response = requests.get(
                 current_url,
-                headers={"User-Agent": USER_AGENT},
+                headers=headers,
                 timeout=REQUEST_TIMEOUT,
                 allow_redirects=False,
             )
@@ -142,24 +166,30 @@ def _resolve(watch: dict, rules, clock) -> tuple[str, requests.Response]:
         contacted_hosts.add(host_key(current_url))
 
         if response.status_code in REDIRECT_STATUSES:
-            location = response.headers.get("Location")
+            location = _header(response.headers, "Location")
             if location:
                 current_url = _redirect_target(current_url, location, redirects_followed)
                 redirects_followed += 1
                 continue
-        return current_url, response
+        return current_url, response, sent_validators
 
 
 def _plain(watch: dict, rules=None) -> tuple[str, int]:
     clock = getattr(rules, "clock", time.time)
-    final_url, response = _resolve(watch, rules, clock)
+    watch.pop("_validators", None)
+    watch.pop("_host_blocked", None)
+    final_url, response, sent_validators = _resolve(watch, rules, clock)
     watch["final_url"] = final_url
     status = response.status_code
-    retry_after = parse_retry_after(response.headers.get("Retry-After"), clock=clock)
+    retry_after = parse_retry_after(_header(response.headers, "Retry-After"), clock=clock)
+    if status == 304:
+        if not sent_validators:
+            raise FetchError(status, "HTTP 304", retry_after=retry_after, url=final_url)
+        return "", 304
     if status >= 400:
         raise FetchError(status, f"HTTP {status}", retry_after=retry_after, url=final_url)
 
-    content_type = response.headers.get("Content-Type", "")
+    content_type = _header(response.headers, "Content-Type") or ""
     content = getattr(response, "content", None)
     text = None
     if content and not re.search(r"(?:^|;)\s*charset\s*=", content_type, re.IGNORECASE):
@@ -173,11 +203,21 @@ def _plain(watch: dict, rules=None) -> tuple[str, int]:
                 status, f"challenge page: {title!r}", challenge=True,
                 retry_after=retry_after, url=final_url,
             )
+        etag = (_header(response.headers, "ETag") or "").strip() or None
+        last_modified = (_header(response.headers, "Last-Modified") or "").strip() or None
+        if etag or last_modified:
+            watch["_validators"] = {
+                "url": final_url,
+                "etag": etag,
+                "last_modified": last_modified,
+            }
     return text, status
 
 
 def _browser(watch: dict, rules) -> tuple[str, int | None]:
     clock = getattr(rules, "clock", time.time)
+    watch.pop("_validators", None)
+    watch.pop("_host_blocked", None)
     try:
         from playwright.sync_api import Error as PlaywrightError, sync_playwright
     except ImportError as exc:
@@ -187,12 +227,12 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
             "then python -m playwright install chromium",
         ) from exc
 
-    final_url, precheck = _resolve(watch, rules, clock)
-    if precheck.status_code >= 400:
+    final_url, precheck, _ = _resolve(watch, rules, clock)
+    if precheck.status_code == 304 or precheck.status_code >= 400:
         raise FetchError(
             precheck.status_code,
             f"HTTP {precheck.status_code}",
-            retry_after=parse_retry_after(precheck.headers.get("Retry-After"), clock=clock),
+            retry_after=parse_retry_after(_header(precheck.headers, "Retry-After"), clock=clock),
             url=final_url,
         )
     if rules is not None and host_key(final_url) != host_key(watch["url"]):
@@ -202,6 +242,7 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
     blocked_count = 0
     last_blocked_url = None
     navigation_error = None
+    blocked_hosts: set[str] = set()
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
@@ -224,7 +265,8 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
                     try:
                         for hops in range(MAX_REDIRECTS + 1):
                             target_watch = _watch_for_url(watch, target)
-                            if rules.backoff(target)[0]:
+                            target_host = host_key(target)
+                            if target_host in blocked_hosts or rules.backoff(target)[0]:
                                 raise PacedError(target, rules.wait_seconds(target, target_watch), backoff=True)
                             _check_target_robots(rules, target, target_watch)
 
@@ -234,7 +276,19 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
                             finally:
                                 rules.record_attempt(target, watch=target_watch, at=start)
 
-                            location = response.headers.get("location") or response.headers.get("Location")
+                            if not (navigation and not in_iframe) and response.status in BLOCK_STATUSES:
+                                if target_host and target_host not in blocked_hosts:
+                                    blocked_hosts.add(target_host)
+                                    retry_after = parse_retry_after(
+                                        _header(response.headers, "Retry-After"), clock=clock
+                                    )
+                                    rules.record_block(
+                                        target, retry_after=retry_after, watch=target_watch, at=start
+                                    )
+                                route.fulfill(response=response)
+                                return
+
+                            location = _header(response.headers, "Location")
                             if response.status not in REDIRECT_STATUSES or not location:
                                 break
                             previous, target = target, _redirect_target(target, location, hops)
@@ -310,6 +364,8 @@ def _browser(watch: dict, rules) -> tuple[str, int | None]:
                 if blocked_count > 0:
                     print(f"  blocked {blocked_count} requests disallowed by robots.txt")
                 watch["final_url"] = page.url
+                if host_key(watch["url"]) in blocked_hosts or host_key(page.url) in blocked_hosts:
+                    watch["_host_blocked"] = True
                 return page.content(), status
             finally:
                 browser.close()

@@ -41,8 +41,18 @@ DEFAULT_WATCHES = Path("watches.yml")
 DEFAULT_STATE = Path("state/state.json")
 MIN_LOOP_SECONDS = 30
 CHECK_CACHE_SECONDS = 600
+VALIDATOR_MAX_AGE_SECONDS = 24 * 60 * 60
 LEGACY_TEXT_LIMIT = 50_000
 BASELINE_KEYS = ("url", "selector", "new_links", "browser")
+VALIDATOR_KEYS = (
+    "url",
+    "selector",
+    "ignore",
+    "alert_when_appears",
+    "alert_when_gone",
+    "new_links",
+    "browser",
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -216,6 +226,7 @@ def run_round(args, clock) -> int:
 
     indexed_watches = list(enumerate(watches))
     indexed_watches.sort(key=lambda item: _watch_sort_key(item, pages))
+    shared_conditionals = _plan_conditionals(indexed_watches, pages, args, round_start)
 
     failed = False
     fetched = {}
@@ -223,7 +234,9 @@ def run_round(args, clock) -> int:
         if args.only is not None and watch["name"] != args.only:
             continue
         try:
-            ok = check_watch(watch, pages, rules, args, clock, round_start, fetched)
+            ok = check_watch(
+                watch, pages, rules, args, clock, round_start, fetched, shared_conditionals
+            )
         except Exception as exc:
             ok = False
             name = watch["name"]
@@ -283,12 +296,13 @@ def _record_fetch_error(rules, watch, exc, at) -> None:
             rules.record_block(exc.url, retry_after=exc.retry_after)
 
 
-def _print_baseline(watch, text, link_count) -> None:
+def _print_baseline(watch, text, link_count, dry_run: bool = False) -> None:
     name = watch["name"]
     count = f"{len(text)} chars"
     if watch.get("new_links") is not None:
         count += f", {link_count} matching links"
-    print(f"{name}: baseline saved ({count})")
+    status = "baseline not saved (dry run)" if dry_run else "baseline saved"
+    print(f"{name}: {status} ({count})")
 
     appears = watch.get("alert_when_appears")
     gone = watch.get("alert_when_gone")
@@ -301,7 +315,140 @@ def _print_baseline(watch, text, link_count) -> None:
         print(f"{name}: {gone!r} is not on the page; alerts only after it appears and goes away")
 
 
-def check_watch(watch: dict, pages: dict, rules: Rules, args, clock, round_start=None, fetched=None) -> bool:
+def _validator_settings(watch: dict) -> dict:
+    settings = {key: watch.get(key) for key in VALIDATOR_KEYS}
+    settings["browser"] = bool(settings.get("browser", False))
+    settings["ignore"] = list(settings.get("ignore") or [])
+    return settings
+
+
+def _fetch_key(watch: dict) -> tuple:
+    url = watch["url"]
+    browser = bool(watch.get("browser"))
+    return (url, browser, bool(watch.get("i_have_permission")), watch.get("selector") if browser else None)
+
+
+def _conditional_for_watch(watch: dict, entry: dict, now: float) -> dict | None:
+    if watch.get("browser"):
+        return None
+    if "text" not in entry or "settings" not in entry:
+        return None
+    if entry["settings"] != {key: watch.get(key) for key in BASELINE_KEYS}:
+        return None
+    if entry.get("validator_settings") != _validator_settings(watch):
+        return None
+    validator_url = entry.get("validator_url")
+    etag = entry.get("etag")
+    last_modified = entry.get("last_modified")
+    validated_at = entry.get("validated_at")
+    if not isinstance(validator_url, str) or not validator_url:
+        return None
+    if not (isinstance(etag, str) and etag) and not (isinstance(last_modified, str) and last_modified):
+        return None
+    try:
+        age = now - float(validated_at)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(age) or age < 0 or age >= VALIDATOR_MAX_AGE_SECONDS:
+        return None
+    return {
+        "url": validator_url,
+        "etag": etag if isinstance(etag, str) and etag else None,
+        "last_modified": last_modified if isinstance(last_modified, str) and last_modified else None,
+    }
+
+
+def _plan_conditionals(indexed_watches, pages: dict, args, round_start: float) -> dict[tuple, dict | None]:
+    plan: dict[tuple, dict | None] = {}
+    for _idx, watch in indexed_watches:
+        if args.only is not None and watch["name"] != args.only:
+            continue
+        if watch.get("browser"):
+            continue
+        entry = pages.get(watch["name"], {})
+        last_check = entry.get("last_check")
+        if last_check is not None:
+            try:
+                if (round_start - float(last_check)) < (float(watch.get("every", 300)) - 1.0):
+                    continue
+            except (TypeError, ValueError):
+                pass
+        key = _fetch_key(watch)
+        cond = _conditional_for_watch(watch, entry, round_start)
+        if key not in plan:
+            plan[key] = cond
+        elif plan[key] != cond:
+            plan[key] = None
+    return plan
+
+
+def _apply_validators(entry: dict, watch: dict, validators: dict | None, fetched_at: float) -> None:
+    for key in ("etag", "last_modified", "validator_url", "validator_settings", "validated_at"):
+        entry.pop(key, None)
+    if watch.get("browser") or not validators:
+        return
+    etag = validators.get("etag")
+    last_modified = validators.get("last_modified")
+    if not etag and not last_modified:
+        return
+    if etag:
+        entry["etag"] = etag
+    if last_modified:
+        entry["last_modified"] = last_modified
+    entry["validator_url"] = validators["url"]
+    entry["validator_settings"] = _validator_settings(watch)
+    entry["validated_at"] = fetched_at
+
+
+def _load_check_url_cache(watch: dict, rules: Rules, args, now: float):
+    state_path = getattr(args, "state", None)
+    if state_path is None:
+        return None
+    url = watch["url"]
+    browser = bool(watch.get("browser"))
+    url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    cache_key = f"browser-{url_hash}" if browser else url_hash
+    cache_meta = (rules.state.get("check_url_cache") or {}).get(cache_key)
+    if not isinstance(cache_meta, dict):
+        return None
+    if cache_meta.get("url", url) != url:
+        return None
+    if cache_meta.get("status") != 200:
+        return None
+    try:
+        fetched_at = float(cache_meta["fetched_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (now - fetched_at) < 0 or (now - fetched_at) >= CHECK_CACHE_SECONDS:
+        return None
+    cache_file = Path(state_path).parent / "check-url-cache" / cache_key
+    if not cache_file.exists():
+        return None
+    try:
+        html = cache_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    final_url = cache_meta.get("final_url") or url
+    validators = None
+    if not browser and (cache_meta.get("etag") or cache_meta.get("last_modified")):
+        validators = {
+            "url": final_url,
+            "etag": cache_meta.get("etag"),
+            "last_modified": cache_meta.get("last_modified"),
+        }
+    return html, 200, final_url, validators, fetched_at
+
+
+def check_watch(
+    watch: dict,
+    pages: dict,
+    rules: Rules,
+    args,
+    clock,
+    round_start=None,
+    fetched=None,
+    shared_conditionals=None,
+) -> bool:
     """Check one watch. Returns False only when it could not be checked or alerted."""
     # The round's start time decides "is this watch due", so a slow earlier watch does
     # not push this one into the next round. Host pacing keeps using real request times.
@@ -355,40 +502,98 @@ def check_watch(watch: dict, pages: dict, rules: Rules, args, clock, round_start
         print(f"{name}: not allowed ({reason})")
         return True
 
-    browser = bool(watch.get("browser"))
-    key = (url, browser, bool(watch.get("i_have_permission")), watch.get("selector") if browser else None)
+    is_new_watch = "text" not in entry
+    key = _fetch_key(watch)
+    cached = None
     if fetched is not None and key in fetched:
-        html, watch["final_url"] = fetched[key]
+        html, status, final_url, validators, fetched_at, sent_conditional = fetched[key]
+        watch["final_url"] = final_url
     else:
-        due, why = rules.due(url, watch)
-        if not due:
-            remaining = rules.wait_seconds(url, watch)
-            print(f"{name}: waiting (site pacing, try again in {remaining} s)")
-            return True
+        if is_new_watch:
+            cached = _load_check_url_cache(watch, rules, args, clock())
+        if cached is not None:
+            html, status, final_url, validators, fetched_at = cached
+            watch["final_url"] = final_url
+            sent_conditional = False
+        else:
+            due, why = rules.due(url, watch)
+            if not due:
+                remaining = rules.wait_seconds(url, watch)
+                print(f"{name}: waiting (site pacing, try again in {remaining} s)")
+                return True
 
-        request_start = clock()
-        try:
-            html, _status = fetch_page(watch, rules)
-        except PacedError as exc:
-            print(f"{name}: {exc}")
-            return True
-        except RobotsDisallowedError as exc:
-            rules.record_attempt(url, watch=watch, at=request_start)
-            _note_watch_refusal(args, watch, entry, f"{exc.target_url}: {exc.reason}", exc.target_url)
-            entry["last_check"] = now
-            pages[name] = entry
-            print(f"{name}: not allowed ({exc.reason})")
-            return True
-        except FetchError as exc:
-            _record_fetch_error(rules, watch, exc, request_start)
+            cond = (
+                shared_conditionals.get(key)
+                if shared_conditionals is not None
+                else _conditional_for_watch(watch, entry, now)
+            )
+            if cond is not None:
+                watch["_conditional"] = cond
+            else:
+                watch.pop("_conditional", None)
+            sent_conditional = cond is not None
+
+            request_start = clock()
+            try:
+                html, status = fetch_page(watch, rules)
+            except PacedError as exc:
+                print(f"{name}: {exc}")
+                return True
+            except RobotsDisallowedError as exc:
+                rules.record_attempt(url, watch=watch, at=request_start)
+                _note_watch_refusal(args, watch, entry, f"{exc.target_url}: {exc.reason}", exc.target_url)
+                entry["last_check"] = now
+                pages[name] = entry
+                print(f"{name}: not allowed ({exc.reason})")
+                return True
+            except FetchError as exc:
+                _record_fetch_error(rules, watch, exc, request_start)
+                _note_watch_failure(args, watch, entry, exc)
+                entry["last_check"] = now
+                pages[name] = entry
+                print(f"{name}: failed ({entry['failures']}x): {exc}")
+                return False
+            finally:
+                watch.pop("_conditional", None)
+
+            final_url = watch.get("final_url", url)
+            validators = watch.pop("_validators", None)
+            if status == 304 and (not sent_conditional or is_new_watch):
+                exc = FetchError(304, "HTTP 304", url=final_url)
+                _record_fetch_error(rules, watch, exc, request_start)
+                _note_watch_failure(args, watch, entry, exc)
+                entry["last_check"] = now
+                pages[name] = entry
+                print(f"{name}: failed ({entry['failures']}x): {exc}")
+                return False
+
+            if watch.pop("_host_blocked", False):
+                rules.record_attempt(url, watch=watch, at=request_start)
+            else:
+                rules.record_success(url, watch=watch, at=request_start)
+            fetched_at = request_start
+            if fetched is not None:
+                fetched[key] = (html, status, final_url, validators, fetched_at, sent_conditional)
+
+    settings = {key: watch.get(key) for key in BASELINE_KEYS}
+    legacy = "settings" not in entry
+    edited = not legacy and entry["settings"] != settings
+
+    if status == 304:
+        if not sent_conditional or is_new_watch or edited:
+            exc = FetchError(304, "HTTP 304", url=watch.get("final_url", url))
             _note_watch_failure(args, watch, entry, exc)
             entry["last_check"] = now
             pages[name] = entry
             print(f"{name}: failed ({entry['failures']}x): {exc}")
             return False
-        rules.record_success(url, watch=watch, at=request_start)
-        if fetched is not None:
-            fetched[key] = (html, watch.get("final_url", url))
+        clear_refused(entry)
+        entry["last_check"] = now
+        if note_success(entry):
+            _send(args, watch, f"Watch OK again: {name}", "Checks are succeeding again.", url)
+        pages[name] = entry
+        print(f"{name}: no change (304)")
+        return True
 
     clear_refused(entry)
     entry["last_check"] = now
@@ -407,9 +612,6 @@ def check_watch(watch: dict, pages: dict, rules: Rules, args, clock, round_start
         print(f"{name}: only the first {MAX_STORED_CHARS:,} characters are compared")
         text = text[:MAX_STORED_CHARS]
     discovered = new_links(watch, html)
-    settings = {key: watch.get(key) for key in BASELINE_KEYS}
-    legacy = "settings" not in entry
-    edited = not legacy and entry["settings"] != settings
     if edited:
         entry.pop("text", None)
         entry.pop("links", None)
@@ -422,8 +624,9 @@ def check_watch(watch: dict, pages: dict, rules: Rules, args, clock, round_start
 
     if "text" not in entry:
         entry.update(snapshot)
+        _apply_validators(entry, watch, validators, fetched_at)
         pages[name] = entry
-        _print_baseline(watch, text, len(discovered))
+        _print_baseline(watch, text, len(discovered), dry_run=args.dry_run)
         return True
 
     old = entry["text"]
@@ -454,6 +657,7 @@ def check_watch(watch: dict, pages: dict, rules: Rules, args, clock, round_start
 
     if message is None:
         entry.update(snapshot)
+        _apply_validators(entry, watch, validators, fetched_at)
         pages[name] = entry
         print(f"{name}: no change" if old == compared_text else f"{name}: changed, but nothing to alert about")
         return True
@@ -463,6 +667,7 @@ def check_watch(watch: dict, pages: dict, rules: Rules, args, clock, round_start
         pages[name] = entry  # keep the old text so the alert is retried next round
         return False
     entry.update(snapshot)
+    _apply_validators(entry, watch, validators, fetched_at)
     entry["changed"] = iso_now(clock)
     pages[name] = entry
     if args.dry_run:
@@ -546,6 +751,7 @@ def check_url(args, clock=time.time) -> int:
                 print(f"waiting: this site was contacted {elapsed} s ago; try again in {remaining} s")
             else:
                 print(f"{why}; try again in {remaining} s")
+            save_state(args.state, state)
             return 0
 
         try:
@@ -570,10 +776,19 @@ def check_url(args, clock=time.time) -> int:
         cache_dir.mkdir(parents=True, exist_ok=True)
         _drop_expired_cache(cache_dir, entries, now)
         cache_file.write_text(html, encoding="utf-8")
-        entries[cache_key] = {
+        validators = watch.pop("_validators", None)
+        cache_meta = {
             "fetched_at": now,
             "status": status,
+            "url": args.url,
+            "final_url": watch.get("final_url", args.url),
         }
+        if status == 200 and not args.browser and validators:
+            if validators.get("etag"):
+                cache_meta["etag"] = validators["etag"]
+            if validators.get("last_modified"):
+                cache_meta["last_modified"] = validators["last_modified"]
+        entries[cache_key] = cache_meta
         save_state(args.state, state)
 
     print(f"HTTP status: {status if status is not None else 'unknown'}")

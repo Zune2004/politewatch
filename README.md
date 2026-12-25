@@ -79,6 +79,7 @@ politewatch only notifies. It never buys, books, logs in, or fills forms.
 - It obeys `robots.txt` (RFC 9309) with `*` and `$` wildcards. Blank lines inside groups and percent-encoding are handled. Rules match the path as sent, including `;params`. Rules past the first 500 KiB of a `robots.txt` file are ignored, as RFC 9309 allows.
 - It refuses disallowed pages, including every redirect hop in both plain and browser mode.
 - In browser mode, every request (including the page itself, redirect hops, scripts, XHR, and frames) is checked against `robots.txt` before it is made, and service workers are blocked. A redirect of a POST, or of a request with an `Authorization` header to another host, is not followed. It makes one plain pre-check first to check redirects and headers; a 4xx or 5xx on the pre-check backs off before the browser starts.
+- In plain mode, it saves each page's `ETag` and `Last-Modified` headers and sends conditional requests (`If-None-Match` / `If-Modified-Since`) so `304 Not Modified` responses skip re-downloading; it still makes a full request at least once every 24 hours.
 - It checks one site at most once every 5 minutes (to within a second), or once per `Crawl-delay` if that is larger. All watches on a site share this, and so do `run`, `--dry-run` and `check-url`. One check can take more than one request: `robots.txt` (once a day), a redirect inside the site, and in browser mode a plain pre-check plus the scripts and data the page itself loads. A redirect to another site counts as a check of that site too. While it waits, it prints `waiting (site pacing, try again in N s)` or `waiting (back-off, try again in N s)`.
 - It sends an honest User-Agent: `politewatch/0.2 (+https://github.com/Zune2004/politewatch)`.
 - A `robots.txt` response of 401 or 403 means "stay away" (stricter than RFC 9309, on purpose); politewatch stays away and retries after 10 minutes, doubling up to 24 hours. A 429 or any 5xx also waits 10 minutes, doubling up to 6 hours (or longer if `Retry-After` says so). A network error means "try again in 10 minutes". Other 4xx responses mean "no rules".
@@ -157,9 +158,9 @@ watches:
    politewatch run --every 300
    ```
 
-   The first check saves a baseline and sends nothing. After that you get an alert when the text changes. Stop it with Ctrl+C.
+   The first check saves a baseline and sends nothing. If you ran `check-url` on that same URL (with the same `--browser` setting) within the last 10 minutes, a new watch takes its baseline from the `check-url` cache right away with no new request. After that you get an alert when the text changes. Stop it with Ctrl+C.
 
-If you see `waiting (site pacing, try again in N s)`, nothing is wrong: step 2 already contacted that site, and politewatch leaves 5 minutes between checks. Leave it running, or come back after that time. This is also why `check-url`, then `run --dry-run`, then `run` on the same site takes about 10 minutes.
+If you see `waiting (site pacing, try again in N s)` for an existing watch or another page on the same site, nothing is wrong: politewatch leaves 5 minutes between requests to a site. Leave it running, or come back after that time.
 
 `politewatch run --dry-run` prints alerts instead of sending them and does not save a baseline. Before the first real `run` it can only show that the page is readable; afterwards it shows what would be sent. With watches on different pages of one site, a dry run checks only the first; use `--only NAME` to pick another.
 

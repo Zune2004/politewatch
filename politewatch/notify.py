@@ -48,7 +48,61 @@ def _cut_message(message: str, limit: int = MAX_MESSAGE_BYTES) -> str:
     return f"{prefix.rstrip()}\n{marker}" if prefix else marker
 
 
+def _truncate_bytes(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    return raw[:limit].decode("utf-8", errors="ignore")
+
+
+def _cut_title_bytes(title: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(title.encode("utf-8")) <= limit:
+        return title
+    if limit <= 3:
+        return _truncate_bytes(title, limit)
+    return _truncate_bytes(title, limit - 3).rstrip() + "..."
+
+
+def _fit_bytes(title: str, message: str, url: str | None, max_bytes: int) -> str:
+    """Fit title + message + url within max_bytes: cut message first, then title, then drop URL."""
+    marker = "message cut"
+    suffix = f"\n\n{url}" if url else ""
+    overhead = len((f"{title}\n\n" + suffix).encode("utf-8"))
+    msg_budget = min(MAX_MESSAGE_BYTES, max_bytes - overhead)
+    if len(message.encode("utf-8")) <= msg_budget:
+        return f"{title}\n\n{message}{suffix}"
+    if msg_budget >= len(marker):
+        return f"{title}\n\n{_cut_message(message, msg_budget)}{suffix}"
+
+    min_body = message if len(message.encode("utf-8")) < len(marker) else marker
+    title_budget = max_bytes - len((f"\n\n{min_body}{suffix}").encode("utf-8"))
+    min_title_bytes = min(len(title.encode("utf-8")), 4)
+    if not url or title_budget >= min_title_bytes:
+        cut_title = _cut_title_bytes(title, title_budget)
+        result = f"{cut_title}\n\n{min_body}{suffix}"
+        if len(result.encode("utf-8")) <= max_bytes:
+            return result
+
+    dropped_suffix = "\n\n(URL dropped: too long)" if url else ""
+    overhead = len((f"{title}\n\n" + dropped_suffix).encode("utf-8"))
+    msg_budget = min(MAX_MESSAGE_BYTES, max_bytes - overhead)
+    if msg_budget >= len(marker) or len(message.encode("utf-8")) <= msg_budget:
+        body = message if len(message.encode("utf-8")) <= msg_budget else _cut_message(message, msg_budget)
+        result = f"{title}\n\n{body}{dropped_suffix}"
+    else:
+        title_budget = max_bytes - len((f"\n\n{min_body}{dropped_suffix}").encode("utf-8"))
+        cut_title = _cut_title_bytes(title, title_budget)
+        result = f"{cut_title}\n\n{min_body}{dropped_suffix}"
+    return _truncate_bytes(result, max_bytes)
+
+
 def _alert_text(title, message, url, *, max_bytes=None, max_chars=None, slack=False):
+    if max_bytes is not None:
+        return _fit_bytes(title, message, url, max_bytes)
     suffix = f"\n\n{url}" if url else ""
     limit = MAX_MESSAGE_BYTES
     if max_chars is not None:
@@ -59,8 +113,6 @@ def _alert_text(title, message, url, *, max_bytes=None, max_chars=None, slack=Fa
         title = title[:available - len("message cut")]
         limit = available - len(title)
     prefix = f"{title}\n\n"
-    if max_bytes is not None:
-        limit = min(limit, max_bytes - len((prefix + suffix).encode("utf-8")))
     text = prefix + _cut_message(message, limit)
     return (escape(text, quote=False) if slack else text) + suffix
 
