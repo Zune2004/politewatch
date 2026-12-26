@@ -115,7 +115,7 @@ You need Python 3.10 or newer.
 pip install politewatch
 ```
 
-If your terminal then says `politewatch` is not found, Python's scripts folder is not on your PATH. Use `python -m politewatch` instead; it does the same. If that says `No module named politewatch`, the install did not finish or went to another Python: run `python -m pip install politewatch` and try again.
+If your terminal then says `politewatch` is not found, Python's scripts folder is not on your PATH. Use `python -m politewatch` instead; it does the same. If that says `No module named politewatch`, the install did not finish or went to another Python: run `python -m pip install politewatch` and try again. The same command repairs an install that is `not complete`.
 
 Only for pages that need JavaScript (`browser: true`), also install the browser part:
 
