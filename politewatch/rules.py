@@ -40,9 +40,20 @@ UNRESERVED_CHARS = frozenset(
 
 
 def host_key(url: str) -> str:
-    """The pacing/robots key: lowercase host, no userinfo, no trailing dot, default port dropped."""
+    """The pacing key: lowercase host, no userinfo, no trailing dot, default port dropped."""
+    return _authority(url, drop_default=True)
+
+
+def _authority(url: str, drop_default: bool) -> str:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
+    if not host.isascii():
+        try:
+            prepared = requests.PreparedRequest()
+            prepared.prepare_url(url, None)
+            host = urlsplit(prepared.url).hostname or host
+        except (requests.RequestException, ValueError, LocationParseError):
+            pass
     if host.endswith("."):
         host = host.rstrip(".")
     if ":" in host:
@@ -52,7 +63,7 @@ def host_key(url: str) -> str:
     except ValueError:
         port = None
     default_port = {"http": 80, "https": 443}.get((parts.scheme or "").lower())
-    if port is not None and port != default_port:
+    if port is not None and (not drop_default or port != default_port):
         host = f"{host}:{port}"
     return host
 
@@ -125,38 +136,25 @@ def _normalize_for_match(raw: str) -> str:
 
 def _glob_match(pattern: str, target: str, anchored: bool) -> bool:
     """Linear-time '*' glob matching (no regex backtracking)."""
-    p = 0
-    t = 0
-    star = -1
-    match = 0
-    while t < len(target):
-        if p < len(pattern) and pattern[p] == target[t]:
-            p += 1
-            t += 1
-            if not anchored and p == len(pattern):
-                return True
-        elif p < len(pattern) and pattern[p] == "*":
-            star = p
-            match = t
-            p += 1
-            if not anchored and p == len(pattern):
-                return True
-        elif star != -1:
-            p = star + 1
-            match += 1
-            t = match
-        else:
+    prefix, *chunks = pattern.split("*")
+    if not chunks:
+        return target == prefix if anchored else target.startswith(prefix)
+    if not target.startswith(prefix):
+        return False
+    start, end = len(prefix), len(target)
+    if anchored:
+        suffix = chunks.pop()
+        if not target.endswith(suffix):
             return False
-    while p < len(pattern) and pattern[p] == "*":
-        p += 1
-        if not anchored and p == len(pattern):
-            return True
-    if p != len(pattern):
-        return False
-    if anchored and t != len(target):
-        # anchored ($): pattern must consume to end of target
-        return False
-    return True
+        end -= len(suffix)
+    # Reserve the anchored suffix and search forward without revisiting matches.
+    for chunk in chunks:
+        if chunk:
+            pos = target.find(chunk, start, end)
+            if pos < 0:
+                return False
+            start = pos + len(chunk)
+    return start <= end
 
 
 class _RobotsGroup:
@@ -278,6 +276,19 @@ class Rules:
         self.state = state
         self.clock = clock
         self.hosts = state.setdefault("hosts", {})
+        for name, entry in list(self.hosts.items()):
+            if "robots" in entry and "scheme" not in entry["robots"]:
+                entry.setdefault("legacy_robots", []).append(entry.pop("robots"))
+            if not name.isascii():
+                # Preserve explicit ports in old pacing keys, even :80 or :443.
+                key = _authority("https://" + name, drop_default=False)
+                if key != name:
+                    merged = self._entry(key)
+                    for field in ("last_fetch", "last_permission_fetch", "backoff_until", "backoff_level"):
+                        if field in entry:
+                            merged[field] = max(entry[field], merged.get(field, entry[field]))
+                    merged.setdefault("legacy_robots", []).extend(entry.get("legacy_robots", []))
+                    del self.hosts[name]
 
     # ------------------------------------------------------------ helpers
 
@@ -318,6 +329,7 @@ class Rules:
                 "status": "unavailable",
                 "code": response.status_code,
                 "refused": True,
+                "retry_after": parse_retry_after(response.headers.get("Retry-After"), clock=self.clock),
                 "message": f"robots.txt refuses automated access (HTTP {response.status_code})",
             }
         if 400 <= response.status_code < 500:
@@ -340,24 +352,29 @@ class Rules:
             "crawl_delay": crawl_delay,
         }
 
+    @staticmethod
+    def _expires(cached: dict) -> float:
+        if cached.get("next_fetch_at") is not None:
+            return float(cached["next_fetch_at"])
+        ttl = ROBOTS_UNAVAILABLE_CACHE_SECONDS if cached["status"] == "unavailable" else ROBOTS_MAX_AGE_SECONDS
+        return float(cached.get("fetched_at", 0)) + ttl
+
     def _load_robots(self, url: str) -> dict:
         entry = self._entry(self._host(url))
         now = self.clock()
-        cached = entry.get("robots")
-        if cached:
-            next_fetch_at = cached.get("next_fetch_at")
-            if next_fetch_at is not None:
-                if now < float(next_fetch_at):
-                    return cached
-            else:
-                fetched_at = float(cached.get("fetched_at", 0))
-                ttl = (
-                    ROBOTS_UNAVAILABLE_CACHE_SECONDS
-                    if cached.get("status") == "unavailable"
-                    else ROBOTS_MAX_AGE_SECONDS
-                )
-                if now - fetched_at < ttl:
-                    return cached
+        scheme = urlsplit(url).scheme
+        key = "robots" if scheme == "https" else "http_robots"
+        cached = entry.get(key)
+        if cached and now < self._expires(cached):
+            return cached
+        if not cached:
+            # State from before rules were kept per scheme: a refusal or pause still counts for both
+            # schemes. Any other old answer is asked for again once, not trusted for the wrong scheme.
+            legacy = entry.get("legacy_robots", [])
+            for old in legacy:
+                if old.get("status") == "unavailable" and now < self._expires(old):
+                    return old
+            cached = max(legacy, key=lambda item: item.get("refusal_level", 0), default=None)
         fresh = self._fetch_robots(url)
         fresh["fetched_at"] = now
         if fresh.get("status") == "unavailable":
@@ -369,18 +386,21 @@ class Rules:
                     ROBOTS_REFUSAL_CAP_SECONDS,
                 )
             elif fresh.get("code") == 429 or (fresh.get("code") or 0) >= 500:
-                our_pause = min(
+                pause = min(
                     ROBOTS_UNAVAILABLE_CACHE_SECONDS * (2 ** (level - 1)),
                     ROBOTS_UNAVAILABLE_CAP_SECONDS,
                 )
-                retry = self._finite_non_negative(fresh.get("retry_after")) or 0.0
-                pause = min(max(retry, our_pause), BACKOFF_MAX_SECONDS)
             else:
                 pause = None
             if pause is not None:
+                retry = self._finite_non_negative(fresh.get("retry_after")) or 0.0
+                pause = min(max(retry, pause), BACKOFF_MAX_SECONDS)
                 fresh["refusal_level"] = level
                 fresh["next_fetch_at"] = now + pause
-        entry["robots"] = fresh
+        fresh["scheme"] = scheme
+        entry[key] = fresh
+        if "robots" in entry and "http_robots" in entry:
+            entry.pop("legacy_robots", None)
         return fresh
 
     def robots_info(self, url: str) -> dict:
@@ -420,13 +440,17 @@ class Rules:
     def _cached_crawl_delay(self, url: str) -> float | None:
         # Pacing must not trigger a fresh robots.txt request (that would be traffic
         # during a back-off), so it only uses what is already cached.
-        cached = self._entry(self._host(url)).get("robots") or {}
-        if cached.get("status") != "ok":
-            return None
-        if "crawl_delay" in cached:
-            return cached.get("crawl_delay")
-        _allowed, _reason, delay = _match_robots(cached.get("text", ""), url)
-        return delay
+        entry = self._entry(self._host(url))
+        answers = [entry[key] for key in ("robots", "http_robots") if key in entry]
+        delays = []
+        for cached in answers or entry.get("legacy_robots", []):
+            if cached.get("status") == "ok":
+                delay = cached.get("crawl_delay")
+                if "crawl_delay" not in cached:
+                    _, _, delay = _match_robots(cached.get("text", ""), url)
+                if delay is not None:
+                    delays.append(delay)
+        return max(delays, default=None)
 
     # ------------------------------------------------------------ pacing / back-off
 
